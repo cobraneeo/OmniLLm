@@ -9,6 +9,7 @@ from backend.models import LaunchConfig, ServerState
 from backend.services.client_connectors import (
     configure_deepseek_harness,
     configure_opencode,
+    parse_jsonc,
     strip_jsonc_comments,
 )
 
@@ -50,6 +51,66 @@ def test_opencode_jsonc_merge_preserves_existing(tmp_path: Path):
     assert model_entry["limit"]["input"] == 65536 - 8192
     assert written["compaction"]["auto"] is True
     assert written["compaction"]["buffer"] >= 1024
+
+
+def test_opencode_jsonc_trailing_commas_preserved(tmp_path: Path):
+    """OpenCode's JSONC allows trailing commas; merging must not drop the config."""
+    oc_path = tmp_path / "opencode.jsonc"
+    oc_path.write_text(
+        "{\n"
+        "  // user config with trailing commas (valid JSONC)\n"
+        '  "$schema": "https://opencode.ai/config.json",\n'
+        '  "theme": "dark",\n'
+        '  "username": "luis",\n'
+        '  "providers": {\n'
+        '    "existing": {"name": "Keep Me"},\n'
+        "  },\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    configure_opencode(
+        api_url="http://127.0.0.1:8080",
+        model_id="Qwen4-35B-A3B",
+        engine="basalt",
+        config_path=oc_path,
+    )
+
+    written = parse_jsonc(oc_path.read_text(encoding="utf-8"))
+    assert written["theme"] == "dark"
+    assert written["username"] == "luis"
+    assert "existing" in written["providers"]
+    assert written["model"] == "omnillm/Qwen4-35B-A3B"
+    assert written["providers"]["omnillm"]["settings"]["baseURL"] == "http://127.0.0.1:8080/v1"
+
+
+def test_parse_jsonc_handles_arrays_and_strings():
+    assert parse_jsonc('{"a": [1, 2,], "b": "x,}",}') == {"a": [1, 2], "b": "x,}"}
+
+
+def test_deepseek_harness_preserves_js_expressions(tmp_path: Path):
+    """DSH profile patches allow ``!!js`` expressions; they must round-trip."""
+    dsh_path = tmp_path / "cordis.patch.yml"
+    dsh_path.write_text(
+        "- id: ui-chat\n"
+        '  name: "@deepseek-ai/dsh-client-ui-chat"\n'
+        "  config:\n"
+        '    enabled: !!js process.env.DSH_CHAT !== "0"\n',
+        encoding="utf-8",
+    )
+
+    res = configure_deepseek_harness(
+        api_url="http://127.0.0.1:8080",
+        model_id="Qwen4-35B-A3B",
+        engine="basalt",
+        config_path=dsh_path,
+    )
+
+    rendered = dsh_path.read_text(encoding="utf-8")
+    assert res["client"] == "deepseek-harness"
+    assert '!!js' in rendered
+    assert dsh_path.with_name("cordis.patch.yml.omnillm.bak").exists()
+    assert "omnillm" in rendered
 
 
 def test_deepseek_harness_yaml_merge_preserves_providers(tmp_path: Path):

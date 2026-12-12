@@ -54,6 +54,113 @@ def strip_jsonc_comments(text: str) -> str:
     return "".join(out)
 
 
+def strip_jsonc_trailing_commas(text: str) -> str:
+    """Drop trailing commas before ``}``/``]`` outside double-quoted strings.
+
+    JSONC (the format used by OpenCode for ``opencode.jsonc``) allows trailing
+    commas, while ``json.loads`` rejects them. Without this, a perfectly valid
+    user config would fail to parse and every other setting in it (theme,
+    username, unrelated providers, ...) would be silently dropped on merge.
+    """
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(text)
+
+    for i, ch in enumerate(text):
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            continue
+
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                continue
+
+        out.append(ch)
+
+    return "".join(out)
+
+
+def parse_jsonc(text: str) -> Any:
+    """Parse JSONC text (comments and trailing commas allowed)."""
+    cleaned = strip_jsonc_trailing_commas(strip_jsonc_comments(text)).strip()
+    if not cleaned:
+        return None
+    return json.loads(cleaned)
+
+
+class TaggedYamlValue:
+    """Inert carrier for YAML values that use custom tags (e.g. DSH ``!!js``).
+
+    DeepSeek Harness profile patches explicitly allow ``!!js`` expressions, but
+    ``yaml.safe_load`` raises ``ConstructorError`` on them and ``yaml.safe_dump``
+    cannot emit them back. Keeping tag and value as plain data lets us read and
+    rewrite the patch without executing or losing the expression.
+    """
+
+    __slots__ = ("tag", "value")
+
+    def __init__(self, tag: str, value: Any) -> None:
+        self.tag = tag
+        self.value = value
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"TaggedYamlValue({self.tag!r}, {self.value!r})"
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, TaggedYamlValue)
+            and self.tag == other.tag
+            and self.value == other.value
+        )
+
+
+class DshPatchLoader(yaml.SafeLoader):
+    """SafeLoader that preserves unknown tags instead of failing."""
+
+
+def _construct_tagged_value(loader: yaml.Loader, tag_suffix: str, node: yaml.Node) -> TaggedYamlValue:
+    if isinstance(node, yaml.ScalarNode):
+        value: Any = loader.construct_scalar(node)
+    elif isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+    else:
+        value = loader.construct_mapping(node, deep=True)
+    return TaggedYamlValue(node.tag, value)
+
+
+DshPatchLoader.add_multi_constructor("", _construct_tagged_value)
+
+
+class DshPatchDumper(yaml.SafeDumper):
+    """SafeDumper that can re-emit preserved custom tags."""
+
+
+def _represent_tagged_value(dumper: yaml.Dumper, data: TaggedYamlValue) -> yaml.Node:
+    if isinstance(data.value, dict):
+        return dumper.represent_mapping(data.tag, data.value)
+    if isinstance(data.value, list):
+        return dumper.represent_sequence(data.tag, data.value)
+    return dumper.represent_scalar(data.tag, str(data.value))
+
+
+DshPatchDumper.add_multi_representer(TaggedYamlValue, _represent_tagged_value)
+
+
 def default_opencode_path() -> Path:
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     cfg_root = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
@@ -160,14 +267,12 @@ def configure_opencode(
     if path.exists():
         backup_path = _backup_file(path)
         raw = path.read_text(encoding="utf-8-sig")
-        cleaned = strip_jsonc_comments(raw).strip()
-        if cleaned:
-            try:
-                parsed = json.loads(cleaned)
-                if isinstance(parsed, dict):
-                    existing = parsed
-            except json.JSONDecodeError:
-                existing = {}
+        try:
+            parsed = parse_jsonc(raw)
+            if isinstance(parsed, dict):
+                existing = parsed
+        except json.JSONDecodeError:
+            existing = {}
 
     base_url = f"{api_url.rstrip('/')}/v1"
     eff_key = api_key or PLACEHOLDER_KEY
@@ -251,7 +356,7 @@ def configure_deepseek_harness(
     if path.exists():
         backup_path = _backup_file(path)
         raw = path.read_text(encoding="utf-8-sig")
-        loaded = yaml.safe_load(raw)
+        loaded = yaml.load(raw, Loader=DshPatchLoader)  # noqa: S506 - SafeLoader subclass, no arbitrary objects
         if isinstance(loaded, list):
             entries = [e for e in loaded if isinstance(e, dict)]
 
@@ -320,7 +425,7 @@ def configure_deepseek_harness(
         pi_cfg["providers"] = providers
     providers["omnillm"] = provider_entry
 
-    rendered = yaml.safe_dump(entries, sort_keys=False, allow_unicode=True)
+    rendered = yaml.dump(entries, Dumper=DshPatchDumper, sort_keys=False, allow_unicode=True)
     path.write_text(rendered, encoding="utf-8")
 
     return {
