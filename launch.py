@@ -190,7 +190,9 @@ def main() -> None:
         "host": args.host,
         "port": port,
         "log_level": "warning" if frozen else "info",
-        "ws": "websockets",
+        # uvicorn >= 0.56 deprecates the legacy "websockets" implementation and
+        # "auto" selects websockets-sansio (or wsproto) without the warning.
+        "ws": "auto",
     }
     if frozen:
         uv_kwargs["log_config"] = None

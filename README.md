@@ -89,6 +89,20 @@ chmod +x OmniLLm.sh
 
 > Si no instalas WebKitGTK en Linux, OmniLLm abre automáticamente en modo ventana app de Chromium/Chrome o navegador predeterminado.
 
+### Problemas conocidos de instalación
+
+- **`npm install` falla con `EPERM` y "Your cache folder contains root-owned files"**: el caché global de npm (`~/.npm`) pertenece a `root` (suele pasar tras usar `sudo npm`). Corrige la propiedad con `sudo chown -R "$(id -u):$(id -g)" ~/.npm` o usa un caché local:
+  ```bash
+  (cd frontend && npm install --cache .npm-cache && npm run build)
+  ```
+- **PyInstaller: `PermissionError: .../Application Support/pyinstaller`**: ocurre en entornos con `HOME` restringido (CI, sandbox, contenedores). Redirige el caché de PyInstaller:
+  ```bash
+  PYINSTALLER_CONFIG_DIR="$PWD/.pyinstaller-cache" ./packaging/macos/build_dmg.sh
+  ```
+- **`hdiutil create failed - El directorio no está vacío`**: `hdiutil` necesita montar una imagen y falla en shells con sandbox o sin sesión gráfica. Ejecuta `packaging/macos/build_dmg.sh` desde una Terminal normal (el `.app` ya se habrá generado en `dist/OmniLLm.app`).
+- **`./OmniLLm.sh: Permission denied`**: en copias antiguas los scripts no tenían permiso de ejecución. Ya se distribuyen en modo `100755`; si usas una copia previa ejecuta `chmod +x OmniLLm.sh MicroHarness.sh packaging/macos/*.sh packaging/linux/*.sh`.
+- **`ConstructorError: could not determine a constructor for the tag 'tag:yaml.org,2002:js'`**: corregido; OmniLLm ya preserva las expresiones `!!js` de los perfiles de DeepSeek Harness al configurar la conexión en 1 clic.
+
 ---
 
 ## Generar instaladores nativos
