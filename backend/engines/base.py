@@ -173,6 +173,10 @@ class BaseEngineAdapter(ABC):
         """Query engine metrics/health endpoint and return normalized telemetry dict."""
         return {}
 
+    def preflight_error(self, spec: LaunchSpec) -> str:
+        """Return a human-readable error if the launch would fail, or ''."""
+        return ""
+
     def stop_extra(self, config: LaunchConfig | None, settings: AppSettings) -> None:
         """Optional secondary stop hook (e.g., `strata launch --stop`)."""
         return None

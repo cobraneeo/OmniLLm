@@ -90,6 +90,23 @@ class ProcessManager:
             self._emit_log(f"[omnillm] AVISO: {warn}")
         self._emit_log(f"[omnillm] Iniciando {adapter.capability.name}: {spec.preview_cmd}")
 
+        preflight_error = adapter.preflight_error(spec)
+        if preflight_error:
+            self._emit_log(f"[omnillm] ERROR: {preflight_error}")
+            with self._lock:
+                self._state = ServerState(
+                    status="error",
+                    engine=config.engine,
+                    model_name=config.model_name or Path(config.model_path).name,
+                    model_path=config.model_path,
+                    api_url=spec.api_base_url,
+                    health_url=spec.health_url,
+                    preview_cmd=spec.preview_cmd,
+                    error=preflight_error,
+                    config=config,
+                )
+            return self.get_state()
+
         popen_kwargs: dict = {
             "cwd": spec.cwd,
             "env": spec.env or os.environ.copy(),

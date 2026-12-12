@@ -60,13 +60,128 @@ def test_strata_build_launch_spec(tmp_path: Path):
         vram_budget_gib=10.5,
         ram_budget_gib=24.0,
         resident_experts=False,
+        spec_tokens=512,
+        reasoning_effort="high",
     )
     spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
     assert "--context" in spec.argv and "131072" in spec.argv
     assert "--kv" in spec.argv and "k8v4" in spec.argv
-    assert "--no-resident-experts" in spec.argv
-    assert "--vram-budget-gib" in spec.argv and "10.5" in spec.argv
-    assert "--ram-budget-gib" in spec.argv and "24.0" in spec.argv
+    # Flags the installed Strata CLI does not accept must never be emitted:
+    # `strata` aborts with "'--resident-experts' is not a strata launch option".
+    assert not any("resident-experts" in arg for arg in spec.argv)
+    for unsupported in ("--vram-budget-gib", "--ram-budget-gib", "--draft-tokens", "--effort"):
+        assert unsupported not in spec.argv
+    # ...and the user is told what was ignored instead of failing silently.
+    joined = " ".join(spec.warnings)
+    assert "vram_budget_gib" in joined
+    assert "ram_budget_gib" in joined
+    assert "spec_tokens" in joined
+    assert "razonamiento" in joined
+    assert "resident_experts" in joined
+
+
+def test_strata_drops_invalid_kv_and_drafter(tmp_path: Path):
+    cap = get_adapter("strata").capability
+    assert cap.supports_budgets is False
+    assert cap.supports_resident_experts is False
+    assert cap.supports_reasoning_effort is False
+    assert "int8" in cap.kv_options
+    assert "q8_0" not in cap.kv_options
+    assert "nvfp4" not in cap.kv_options
+
+    cfg = LaunchConfig(
+        engine="strata",
+        model_path="/models/model.gguf",
+        kv_cache_type="q8_0",
+        drafter="dfly",
+    )
+    spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
+    assert "--kv" not in spec.argv
+    assert "--drafting" in spec.argv and "auto" in spec.argv
+    assert any("q8_0" in w for w in spec.warnings)
+    assert any("dfly" in w for w in spec.warnings)
+
+
+def test_strata_filters_flags_against_installed_binary(monkeypatch, tmp_path: Path):
+    from backend.engines import strata as strata_module
+
+    # Simulate a future Strata that dropped --parallel and --gpu.
+    monkeypatch.setattr(
+        strata_module,
+        "_launch_flags_for",
+        lambda prefix: frozenset(
+            {
+                "--model-path",
+                "--context",
+                "--listen",
+                "--port",
+                "--yes",
+                "--no-tui",
+                "--restart",
+                "--no-api-key",
+            }
+        ),
+    )
+    cfg = LaunchConfig(engine="strata", model_path="/models/model.gguf", parallel=4, gpu="0")
+    spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
+    assert "--parallel" not in spec.argv
+    assert "--gpu" not in spec.argv
+    assert any("--parallel" in w for w in spec.warnings)
+    assert any("--gpu" in w for w in spec.warnings)
+    assert "--context" in spec.argv
+
+
+class _PlanResult:
+    def __init__(self, returncode: int, out: str = "", err: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = out.encode()
+        self.stderr = err.encode()
+
+
+def test_strata_preflight_surfaces_model_error(monkeypatch, tmp_path: Path):
+    from backend.engines import strata as strata_module
+
+    cfg = LaunchConfig(engine="strata", model_path="/models/custom.gguf")
+    spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
+    monkeypatch.setattr(
+        strata_module.subprocess,
+        "run",
+        lambda *a, **k: _PlanResult(
+            5,
+            err=(
+                "strata: These files cannot be used as they are (this is not a model size "
+                "Strata knows). Choose the matching model in the list.\n"
+            ),
+        ),
+    )
+    message = get_adapter("strata").preflight_error(spec)
+    assert "not a model size Strata knows" in message
+    assert not message.startswith("strata:")
+
+
+def test_strata_preflight_passes_when_plan_succeeds(monkeypatch, tmp_path: Path):
+    from backend.engines import strata as strata_module
+
+    cfg = LaunchConfig(engine="strata", model_path="/models/custom.gguf")
+    spec = get_adapter("strata").build_launch_spec(cfg, _settings(tmp_path), tmp_path)
+    monkeypatch.setattr(strata_module.subprocess, "run", lambda *a, **k: _PlanResult(0, out="Plan for 'X'\n"))
+    assert get_adapter("strata").preflight_error(spec) == ""
+
+
+def test_process_manager_reports_preflight_error(monkeypatch, tmp_path: Path):
+    from backend.engines.strata import StrataAdapter
+    from backend.models import AppSettings, LaunchConfig
+    from backend.services.process_manager import ProcessManager
+
+    monkeypatch.setattr(StrataAdapter, "preflight_error", lambda self, spec: "modelo no soportado por Strata")
+    manager = ProcessManager(tmp_path)
+    state = manager.start_engine(
+        LaunchConfig(engine="strata", model_path=str(tmp_path / "model.gguf")),
+        AppSettings(),
+    )
+    assert state.status == "error"
+    assert state.error == "modelo no soportado por Strata"
+    assert any("modelo no soportado por Strata" in line for line in manager.get_logs())
 
 
 def test_llamacpp_build_launch_spec(tmp_path: Path):

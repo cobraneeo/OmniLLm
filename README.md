@@ -102,6 +102,7 @@ chmod +x OmniLLm.sh
 - **`hdiutil create failed - El directorio no está vacío`**: `hdiutil` necesita montar una imagen y falla en shells con sandbox o sin sesión gráfica. Ejecuta `packaging/macos/build_dmg.sh` desde una Terminal normal (el `.app` ya se habrá generado en `dist/OmniLLm.app`).
 - **`./OmniLLm.sh: Permission denied`**: en copias antiguas los scripts no tenían permiso de ejecución. Ya se distribuyen en modo `100755`; si usas una copia previa ejecuta `chmod +x OmniLLm.sh MicroHarness.sh packaging/macos/*.sh packaging/linux/*.sh`.
 - **`ConstructorError: could not determine a constructor for the tag 'tag:yaml.org,2002:js'`**: corregido; OmniLLm ya preserva las expresiones `!!js` de los perfiles de DeepSeek Harness al configurar la conexión en 1 clic.
+- **Strata: `'--resident-experts' is not a strata launch option`**: corregido. OmniLLm solo envía los flags que el binario de Strata configurado anuncia en `strata launch --help`, y antes de arrancar ejecuta `strata launch ... --plan` para mostrar el motivo real si Strata rechaza el modelo. Si Strata responde `this is not a model size Strata knows`, ese GGUF no está en el catálogo de Strata: úsalo con el motor **llama.cpp** u **Ollama**, o elige un modelo que Strata reconozca.
 
 ---
 
