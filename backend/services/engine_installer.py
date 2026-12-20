@@ -84,6 +84,18 @@ def _resolve_vllm_lock_path() -> Path:
     )
 
 
+def _pinned_vllm_version() -> str:
+    """Return the vLLM version pinned in vllm-requirements.lock (or PINNED_VLLM_VERSION)."""
+    try:
+        lock_text = _resolve_vllm_lock_path().read_text(encoding="utf-8")
+        match = re.search(r"^vllm==([^\s\\]+)", lock_text, re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+    except FileNotFoundError:
+        pass
+    return PINNED_VLLM_VERSION
+
+
 def compute_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -772,10 +784,16 @@ class EngineInstallerService:
 
             if status.id == "vllm":
                 base.release_url = "https://pypi.org/project/vllm/"
-                latest_ver = _fetch_pypi_latest_version("vllm")
-                base.latest_version = latest_ver
-                base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+                pypi_ver = _fetch_pypi_latest_version("vllm")
+                locked_ver = _pinned_vllm_version()
+                can_lock_upgrade = bool(
+                    status.installed and is_newer_engine_version(status.version, locked_ver)
+                )
                 if plat == "darwin":
+                    base.latest_version = pypi_ver or locked_ver
+                    base.update_available = bool(
+                        status.installed and is_newer_engine_version(status.version, base.latest_version)
+                    )
                     base.can_update = False
                     base.method = "unsupported"
                     base.notes = "vLLM no tiene soporte GPU oficial en macOS."
@@ -784,21 +802,65 @@ class EngineInstallerService:
                     if status.binary_path:
                         pip_candidates.append(Path(status.binary_path).parent / "pip")
                     pip_bin = next((p for p in pip_candidates if p.is_file()), None)
-                    if status.installed and pip_bin is not None:
+                    if can_lock_upgrade and pip_bin is not None:
+                        lock_path = _resolve_vllm_lock_path()
+                        base.latest_version = locked_ver
+                        base.update_available = True
                         base.can_update = True
                         base.method = "pip_upgrade"
-                        base.command_preview = f"{pip_bin} install --upgrade vllm"
+                        base.command_preview = (
+                            f"{pip_bin} install --require-hashes --no-deps -r {lock_path}"
+                        )
+                        if pypi_ver and is_newer_engine_version(locked_ver, pypi_ver):
+                            base.notes = (
+                                f"Actualiza al lock verificado ({locked_ver}). "
+                                f"PyPI tiene {pypi_ver}, aún no incluida en el lock."
+                            )
                     else:
+                        base.latest_version = pypi_ver or locked_ver
+                        base.update_available = bool(
+                            status.installed and is_newer_engine_version(status.version, base.latest_version)
+                        )
                         base.can_update = False
                         base.method = "manual"
+                        base.command_preview = ""
+                        if status.installed and not can_lock_upgrade and base.update_available:
+                            base.notes = (
+                                f"La versión fijada en el lock ({locked_ver}) ya está instalada; "
+                                f"{base.latest_version} no está en el lock verificado de OmniLLm."
+                            )
+                        elif can_lock_upgrade:
+                            base.notes = "No se encontró pip en el entorno virtual gestionado de vLLM."
                 elif plat == "windows":
-                    if status.installed and status.wsl_enabled:
+                    if can_lock_upgrade and status.wsl_enabled:
+                        base.latest_version = locked_ver
+                        base.update_available = True
                         base.can_update = True
                         base.method = "wsl_pip_upgrade"
-                        base.command_preview = 'wsl --exec "$HOME/.omnillm-vllm/bin/pip" install --upgrade vllm'
+                        base.command_preview = (
+                            'wsl --exec "$HOME/.omnillm-vllm/bin/pip" '
+                            "install --require-hashes --no-deps -r backend/services/vllm-requirements.lock"
+                        )
+                        if pypi_ver and is_newer_engine_version(locked_ver, pypi_ver):
+                            base.notes = (
+                                f"Actualiza al lock verificado ({locked_ver}). "
+                                f"PyPI tiene {pypi_ver}, aún no incluida en el lock."
+                            )
                     else:
+                        base.latest_version = pypi_ver or locked_ver
+                        base.update_available = bool(
+                            status.installed and is_newer_engine_version(status.version, base.latest_version)
+                        )
                         base.can_update = False
                         base.method = "manual"
+                        base.command_preview = ""
+                        if status.installed and not can_lock_upgrade and base.update_available:
+                            base.notes = (
+                                f"La versión fijada en el lock ({locked_ver}) ya está instalada; "
+                                f"{base.latest_version} no está en el lock verificado de OmniLLm."
+                            )
+                        elif can_lock_upgrade:
+                            base.notes = "Habilita WSL2 para actualizar vLLM desde el lock verificado."
                 return base
         except Exception as exc:
             base.error = str(exc)[:300]
@@ -1319,20 +1381,37 @@ class EngineInstallerService:
                     raise RuntimeError(f"Archivo extraído en {engine_dir}, pero no se encontró {bins[0]}.")
 
             elif status.method == "pip_upgrade":
+                lock_path = _resolve_vllm_lock_path()
                 pip_candidates = [engines_root / "vllm-venv" / "bin" / "pip"]
                 if eng_status.binary_path:
                     pip_candidates.append(Path(eng_status.binary_path).parent / "pip")
                 pip_bin = next((p for p in pip_candidates if p.is_file()), None)
                 if pip_bin is None:
                     raise RuntimeError("No se encontró pip en el entorno virtual de vLLM.")
-                rc = self._run_subprocess(job_id, [str(pip_bin), "install", "--upgrade", "vllm"])
-                if rc != 0:
-                    raise RuntimeError(f"pip install --upgrade vllm falló con código {rc}")
-
-            elif status.method == "wsl_pip_upgrade":
                 rc = self._run_subprocess(
                     job_id,
-                    ["wsl", "--exec", "sh", "-c", '"$HOME/.omnillm-vllm/bin/pip" install --upgrade vllm'],
+                    [str(pip_bin), "install", "--require-hashes", "--no-deps", "-r", str(lock_path)],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"pip install vllm (--require-hashes) falló con código {rc}")
+                vllm_bin = pip_bin.parent / "vllm"
+                if vllm_bin.exists():
+                    found_bin = str(vllm_bin)
+
+            elif status.method == "wsl_pip_upgrade":
+                lock_path = _resolve_vllm_lock_path()
+                wsl_lock = windows_to_wsl_path(str(lock_path))
+                rc = self._run_subprocess(
+                    job_id,
+                    [
+                        "wsl",
+                        "--exec",
+                        "sh",
+                        "-c",
+                        '"$HOME/.omnillm-vllm/bin/pip" install --require-hashes --no-deps -r "$1"',
+                        "--",
+                        wsl_lock,
+                    ],
                 )
                 if rc != 0:
                     raise RuntimeError(f"Actualización de vLLM en WSL2 falló con código {rc}")
