@@ -164,3 +164,106 @@ def test_multi_folder_scan_and_shard_grouping(tmp_path: Path):
 
     assert "safetensors" in by_fmt
     assert by_fmt["safetensors"].compatible_engines == ["vllm"]
+
+
+def test_scan_strata_installed_models_and_dedup_strata_file(monkeypatch, tmp_path: Path):
+    import json
+    import subprocess
+    from backend.services import model_scanner
+
+    strata_bin = tmp_path / "strata"
+    strata_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(strata_bin, 0o755)
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    pack_dir = tmp_path / "pack"
+    pack_dir.mkdir()
+    (pack_dir / "vocab.json").write_bytes(b"123456")
+
+    native_strata = models_dir / "Inkling-2-Mini-SQ-15.strata"
+    native_strata.write_bytes(b"x" * 100)
+    mmproj_file = models_dir / "mmproj-BF16.gguf"
+    mmproj_file.write_bytes(b"m" * 20)
+    ple_file = models_dir / "ple-q4.gguf"
+    ple_file.write_bytes(b"p" * 30)
+    other_gguf = models_dir / "Standalone-Q4_K_M.gguf"
+    _write_test_gguf(other_gguf)
+
+    cfg_path = tmp_path / "strata-inkling-2-mini-sq-15.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "model_name": "inkling-2-mini-sq-15",
+                "args": [
+                    "--pack",
+                    str(pack_dir),
+                    "--native",
+                    str(native_strata),
+                    "--native-dense-gguf",
+                    str(native_strata),
+                    "--ple-gguf",
+                    str(ple_file),
+                ],
+                "vision": {"mmproj": str(mmproj_file)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    payload = {
+        "schema_version": 1,
+        "ok": True,
+        "models": [
+            {
+                "id": "inkling-2-mini-sq-15",
+                "name": "inkling-2-mini-sq-15",
+                "source_config": str(cfg_path),
+                "component_status": "present",
+            },
+            {
+                "id": "broken-model",
+                "name": "broken-model",
+                "source_config": str(tmp_path / "missing.json"),
+                "component_status": "missing",
+            },
+        ],
+    }
+
+    def fake_run(argv, **kwargs):
+        assert argv[1:] == ["models", "list", "--output", "json"]
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(model_scanner.subprocess, "run", fake_run)
+
+    settings = AppSettings(
+        model_folders=[ModelFolder(path=str(models_dir), label="Local", enabled=True)],
+        engine_paths={"strata": str(strata_bin)},
+    )
+    models = scan_local_models(settings, include_ollama=False)
+    names = [m.name for m in models]
+    assert "inkling-2-mini-sq-15" in names
+    # The raw .strata file covered by the run config must not appear twice
+    assert "Inkling-2-Mini-SQ-15" not in names
+    # Standalone .gguf files must still be discovered for llama.cpp / ollama
+    assert "Standalone-Q4_K_M" in names
+
+    st_model = next(m for m in models if m.name == "inkling-2-mini-sq-15")
+    assert st_model.format == "strata"
+    assert st_model.folder == "Strata"
+    assert st_model.path == str(cfg_path)
+    assert st_model.quantization == "SQ-15"
+    assert st_model.mmproj_path == str(mmproj_file)
+    assert st_model.compatible_engines == ["strata"]
+    # 100 (native, counted once) + 30 (ple) + 6 (pack/vocab.json) = 136
+    assert st_model.size_bytes == 136
+
+    # Empty strata engine path must return nothing without calling subprocess
+    monkeypatch.setattr(
+        model_scanner.subprocess,
+        "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not run strata when path is empty")),
+    )
+    empty_settings = AppSettings(model_folders=[ModelFolder(path=str(models_dir), label="Local", enabled=True)])
+    models_no_strata = scan_local_models(empty_settings, include_ollama=False)
+    assert all(m.folder != "Strata" for m in models_no_strata)

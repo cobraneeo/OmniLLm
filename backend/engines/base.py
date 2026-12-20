@@ -282,6 +282,10 @@ class BaseEngineAdapter(ABC):
     # (`strata launch --no-tui`): the server is then followed by its health URL, not by the process.
     detaches_server: bool = False
 
+    def detaches_for_config(self, config: Optional[LaunchConfig]) -> bool:
+        """Return True if this launch mode exits cleanly while leaving the server running."""
+        return self.detaches_server
+
     @abstractmethod
     def detect(self, settings: AppSettings) -> EngineStatus:
         """Detect installation status, binary path, and version."""

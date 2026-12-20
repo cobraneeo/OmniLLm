@@ -26,6 +26,7 @@ import {
   EngineInstallJob,
   EnginePreviewResponse,
   EngineStatus,
+  EngineUpdateStatus,
   ExternalClientId,
   GatewayBackend,
   GatewayCatalogEntry,
@@ -136,6 +137,13 @@ export const api = {
   installEngine: (engineId: EngineId) =>
     request<EngineInstallJob>(`/api/engines/install/${engineId}`, { method: 'POST' }),
   getEngineInstallJobs: () => request<EngineInstallJob[]>('/api/engines/install/jobs'),
+  getEngineUpdates: () => request<EngineUpdateStatus[]>('/api/engines/updates'),
+  checkEngineUpdates: (engine?: EngineId) => {
+    const qs = engine ? `?engine=${encodeURIComponent(engine)}` : ''
+    return request<EngineUpdateStatus[]>(`/api/engines/updates/check${qs}`, { method: 'POST' })
+  },
+  updateEngine: (engineId: EngineId) =>
+    request<EngineInstallJob>(`/api/engines/update/${engineId}`, { method: 'POST' }),
   getStrataPresets: () => request<StrataPreset[]>('/api/engines/strata/presets'),
   previewEngine: (config: LaunchConfig) =>
     request<EnginePreviewResponse>('/api/engines/preview', {

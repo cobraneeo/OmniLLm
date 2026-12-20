@@ -1,0 +1,310 @@
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from backend.config_store import ConfigStore
+from backend.engines.ollama import OllamaAdapter
+from backend.main import create_app
+from backend.models import AppSettings, ServerState
+from backend.services import engine_installer
+from backend.services.engine_installer import (
+    EngineInstallerService,
+    EngineUpdateStatus,
+    is_newer_engine_version,
+)
+
+
+def _touch_exe(path: Path) -> Path:
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _wait_job(svc: EngineInstallerService, job_id: str, timeout: float = 3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        cur = next((j for j in svc.list_jobs() if j.id == job_id), None)
+        if cur and cur.status != "running":
+            return cur
+        time.sleep(0.02)
+    return next((j for j in svc.list_jobs() if j.id == job_id), None)
+
+
+def test_is_newer_engine_version():
+    assert is_newer_engine_version("0.1.73", "0.1.85") is True
+    assert is_newer_engine_version("0.1.85", "0.1.85") is False
+    assert is_newer_engine_version("0.2.0", "0.1.99") is False
+    assert is_newer_engine_version("1.0.0", "1.2.0") is True
+    assert is_newer_engine_version("0.31.1", "0.40.25") is True
+    assert is_newer_engine_version("v0.7.3", "v0.8.0") is True
+    assert is_newer_engine_version("version: 1.0.0 (build 12359, commit abc)", "b13171") is True
+    assert is_newer_engine_version("version: 1.0.0 (build 13500, commit abc)", "b13171") is False
+    assert is_newer_engine_version("", "1.0.0") is False
+    assert is_newer_engine_version("1.0.0", "") is False
+
+
+def test_ollama_detect_extracts_clean_version_from_warning(monkeypatch, tmp_path: Path):
+    exe = _touch_exe(tmp_path / "ollama")
+    from backend.engines import ollama as ollama_mod
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            stdout="Warning: could not connect to a running Ollama instance\nWarning: client version is 0.31.1\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(ollama_mod.subprocess, "run", fake_run)
+    status = OllamaAdapter().detect(AppSettings(engine_paths={"ollama": str(exe)}))
+    assert status.installed is True
+    assert status.version == "0.31.1"
+
+
+def test_check_updates_strata_and_homebrew(monkeypatch, tmp_path: Path):
+    strata_bin = _touch_exe(tmp_path / "strata")
+    llama_bin = _touch_exe(tmp_path / "llama-server")
+    ollama_bin = _touch_exe(tmp_path / "ollama")
+
+    store = ConfigStore(tmp_path / "data")
+    s = store.get_settings()
+    s.engine_paths = {
+        "basalt": "",
+        "strata": str(strata_bin),
+        "llamacpp": str(llama_bin),
+        "vllm": "",
+        "ollama": str(ollama_bin),
+    }
+    store.save_settings(s)
+
+    svc = EngineInstallerService(store)
+
+    strata_json = {
+        "ok": True,
+        "engine": {
+            "installed": {"version": "0.1.73"},
+            "offered": {"version": "0.1.85"},
+            "status": "available",
+        },
+        "control": {
+            "installed": "0.1.68",
+            "offered": "0.1.85",
+            "status": "available",
+        },
+    }
+    brew_json = {
+        "formulae": [
+            {
+                "name": "llama.cpp",
+                "installed": [{"version": "1.0.0"}],
+                "versions": {"stable": "1.2.0"},
+            },
+            {
+                "name": "ollama",
+                "installed": [{"version": "0.31.1"}],
+                "versions": {"stable": "0.40.25"},
+            },
+        ]
+    }
+
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "darwin")
+    monkeypatch.setattr(
+        engine_installer,
+        "_brew_info_formulae",
+        lambda formulae, run_brew_update=False: {f["name"]: f for f in brew_json["formulae"]},
+    )
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == str(strata_bin) and "update" in argv and "--check" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(strata_json), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="version: 1.0.0 (build 12359)\n", stderr="")
+
+    monkeypatch.setattr(engine_installer.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        engine_installer,
+        "_fetch_github_latest_release",
+        lambda repo: {"tag_name": "v0.8.0", "html_url": f"https://github.com/{repo}/releases/tag/v0.8.0"},
+    )
+    monkeypatch.setattr(engine_installer, "_fetch_pypi_latest_version", lambda pkg: "0.40.0")
+
+    results = svc.check_updates()
+    by_eng = {r.engine: r for r in results}
+
+    assert by_eng["strata"].update_available is True
+    assert by_eng["strata"].current_version == "0.1.73"
+    assert by_eng["strata"].latest_version == "0.1.85"
+    assert by_eng["strata"].can_update is True
+    assert by_eng["strata"].method == "strata_update"
+
+    assert by_eng["llamacpp"].update_available is True
+    assert by_eng["llamacpp"].current_version == "1.0.0"
+    assert by_eng["llamacpp"].latest_version == "1.2.0"
+    assert by_eng["llamacpp"].can_update is True
+    assert by_eng["llamacpp"].method == "brew_upgrade"
+
+    assert by_eng["ollama"].update_available is True
+    assert by_eng["ollama"].current_version == "0.31.1"
+    assert by_eng["ollama"].latest_version == "0.40.25"
+    assert by_eng["ollama"].can_update is True
+    assert by_eng["ollama"].method == "brew_upgrade"
+
+    assert by_eng["basalt"].can_update is False
+    assert by_eng["vllm"].can_update is False
+
+
+def test_check_updates_windows_github_and_linux_pypi(monkeypatch, tmp_path: Path):
+    basalt_bin = _touch_exe(tmp_path / "basalt")
+    vllm_dir = tmp_path / "data" / "engines" / "vllm-venv" / "bin"
+    vllm_dir.mkdir(parents=True)
+    vllm_bin = _touch_exe(vllm_dir / "vllm")
+    _touch_exe(vllm_dir / "pip")
+
+    store = ConfigStore(tmp_path / "data")
+    s = store.get_settings()
+    s.engine_paths = {"basalt": str(basalt_bin), "vllm": str(vllm_bin)}
+    store.save_settings(s)
+
+    from backend.engines import basalt as basalt_mod
+    from backend.engines import vllm as vllm_mod
+
+    monkeypatch.setattr(basalt_mod, "run_version_probe", lambda argv, timeout=3.0: "basalt v0.7.3")
+    monkeypatch.setattr(vllm_mod, "run_version_probe", lambda argv, timeout=3.0: "0.35.0")
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "linux")
+    monkeypatch.setattr(
+        engine_installer,
+        "_fetch_github_latest_release",
+        lambda repo: {"tag_name": "v0.8.1", "html_url": f"https://github.com/{repo}/releases/tag/v0.8.1"},
+    )
+    monkeypatch.setattr(engine_installer, "_fetch_pypi_latest_version", lambda pkg: "0.36.0")
+
+    svc = EngineInstallerService(store)
+    basalt_upd = svc.check_updates("basalt")[0]
+    assert basalt_upd.update_available is True
+    assert basalt_upd.latest_version == "v0.8.1"
+    assert basalt_upd.method == "github_release"
+    assert basalt_upd.can_update is True
+
+    vllm_upd = svc.check_updates("vllm")[0]
+    assert vllm_upd.update_available is True
+    assert vllm_upd.latest_version == "0.36.0"
+    assert vllm_upd.method == "pip_upgrade"
+    assert vllm_upd.can_update is True
+
+
+def test_start_update_strata_brew_and_fail_closed_github(monkeypatch, tmp_path: Path):
+    strata_bin = _touch_exe(tmp_path / "strata")
+    llama_bin = _touch_exe(tmp_path / "llama-server")
+    store = ConfigStore(tmp_path / "data")
+    s = store.get_settings()
+    s.engine_paths = {"strata": str(strata_bin), "llamacpp": str(llama_bin)}
+    store.save_settings(s)
+
+    invalidated: list[bool] = []
+    svc = EngineInstallerService(store, on_complete=lambda: invalidated.append(True))
+
+    ran_cmds: list[list[str]] = []
+
+    def fake_run_sub(job_id: str, argv: list[str], cwd=None) -> int:
+        ran_cmds.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(svc, "_run_subprocess", fake_run_sub)
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "darwin")
+
+    with svc._lock:
+        svc._update_cache["strata"] = EngineUpdateStatus(
+            engine="strata",
+            name="Strata",
+            installed=True,
+            current_version="0.1.73",
+            latest_version="0.1.85",
+            update_available=True,
+            can_update=True,
+            method="strata_update",
+            command_preview="strata update --yes",
+        )
+        svc._update_cache["llamacpp"] = EngineUpdateStatus(
+            engine="llamacpp",
+            name="llama.cpp",
+            installed=True,
+            current_version="1.0.0",
+            latest_version="1.2.0",
+            update_available=True,
+            can_update=True,
+            method="brew_upgrade",
+            command_preview="brew upgrade llama.cpp",
+        )
+
+    monkeypatch.setattr(svc, "check_updates", lambda engine_id=None: [])
+
+    j_strata = svc.start_update("strata")
+    done_strata = _wait_job(svc, j_strata.id)
+    assert done_strata is not None and done_strata.status == "completed"
+    assert done_strata.action == "update"
+    assert ran_cmds[0][-2:] == ["update", "--yes"]
+
+    j_llama = svc.start_update("llamacpp")
+    done_llama = _wait_job(svc, j_llama.id)
+    assert done_llama is not None and done_llama.status == "completed"
+    assert ran_cmds[1] == ["brew", "upgrade", "llama.cpp"]
+    assert len(invalidated) == 2
+
+    # Fail closed if GitHub release has no SHA-256 digest
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "linux")
+    monkeypatch.setattr(engine_installer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        engine_installer,
+        "_fetch_github_release_by_tag",
+        lambda repo, tag: {
+            "assets": [
+                {
+                    "name": "llama-b99999-bin-ubuntu-x64.tar.gz",
+                    "browser_download_url": "https://example.invalid/llama.tar.gz",
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(engine_installer, "_resolve_release_asset_sha256", lambda rel, asset, pinned: "")
+
+    with svc._lock:
+        svc._update_cache["llamacpp"] = EngineUpdateStatus(
+            engine="llamacpp",
+            name="llama.cpp",
+            installed=True,
+            current_version="b12359",
+            latest_version="b99999",
+            update_available=True,
+            can_update=True,
+            method="github_release",
+            command_preview="download llama.cpp",
+        )
+
+    j_fail = svc.start_update("llamacpp")
+    done_fail = _wait_job(svc, j_fail.id)
+    assert done_fail is not None and done_fail.status == "failed"
+    assert "SHA-256" in done_fail.error
+
+
+def test_engine_update_api_guards_running_engine_and_remote_lan(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("OMNILLM_LAN_TOKEN", "lan-test-token-123")
+    hdrs = {"Authorization": "Bearer lan-test-token-123"}
+    app = create_app(data_dir=tmp_path / "data")
+
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        r_get = client.get("/api/engines/updates", headers=hdrs)
+        assert r_get.status_code == 200
+        assert len(r_get.json()) == 5
+
+        # Running engine must refuse update with 400
+        app.state.proc_mgr._state = ServerState(status="running", engine="strata")
+        r_busy = client.post("/api/engines/update/strata", headers=hdrs)
+        assert r_busy.status_code == 400
+        assert "Detén" in r_busy.json()["detail"]
+
+    with TestClient(app, base_url="http://127.0.0.1:7860", client=("192.168.1.50", 54321)) as lan_client:
+        assert lan_client.post("/api/engines/updates/check", headers=hdrs).status_code == 403
+        assert lan_client.post("/api/engines/update/strata", headers=hdrs).status_code == 403

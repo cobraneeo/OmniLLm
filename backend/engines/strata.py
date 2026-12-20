@@ -33,6 +33,65 @@ def _is_hy4_flash(config: LaunchConfig) -> bool:
     return "hy4" in target
 
 
+def _is_strata_run_config(model_path: str) -> bool:
+    """Return True when `model_path` points to a Strata JSON run config."""
+    return model_path.strip().lower().endswith(".json")
+
+
+def _read_strata_control_version(exe_path: Path) -> Optional[tuple[int, ...]]:
+    """Read numeric VERSION tuple from a Strata control root (`<root>/bin/strata`)."""
+    try:
+        resolved = exe_path.resolve()
+    except OSError:
+        resolved = exe_path
+    if resolved.parent.name.lower() != "bin":
+        return None
+    ver_file = resolved.parent.parent / "VERSION"
+    if not ver_file.is_file():
+        return None
+    try:
+        raw = ver_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)+)", raw)
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _version_gt(a: tuple[int, ...], b: tuple[int, ...]) -> bool:
+    max_len = max(len(a), len(b))
+    return a + (0,) * (max_len - len(a)) > b + (0,) * (max_len - len(b))
+
+
+def _resolve_run_config_strata_exe(model_path: str, configured_exe: Path) -> Path:
+    """Prefer a run config's `cwd/bin/strata` when it is newer than the configured CLI."""
+    cfg_path = Path(model_path)
+    if not cfg_path.is_file():
+        return configured_exe
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return configured_exe
+    if not isinstance(data, dict):
+        return configured_exe
+    cwd_raw = str(data.get("cwd") or "").strip()
+    if not cwd_raw:
+        return configured_exe
+    bin_dir = Path(cwd_raw) / "bin"
+    candidates = ("strata.exe", "strata.cmd") if sys.platform == "win32" else ("strata",)
+    cwd_bin = next((bin_dir / name for name in candidates if (bin_dir / name).is_file()), None)
+    if cwd_bin is None:
+        return configured_exe
+    if not configured_exe.is_file():
+        return cwd_bin
+    cwd_ver = _read_strata_control_version(cwd_bin)
+    cfg_ver = _read_strata_control_version(configured_exe)
+    if cwd_ver is not None and (cfg_ver is None or _version_gt(cwd_ver, cfg_ver)):
+        return cwd_bin
+    return configured_exe
+
+
 _CMD_UNSAFE_RE = re.compile(r'[&|<>^%!"\r\n]')
 
 
@@ -127,6 +186,11 @@ def _clean_version(version: str) -> str:
 class StrataAdapter(BaseEngineAdapter):
     # `strata launch --no-tui` serves in the background, prints the address and returns.
     detaches_server = True
+
+    def detaches_for_config(self, config: Optional[LaunchConfig]) -> bool:
+        if config is not None and not config.strata_preset.strip() and _is_strata_run_config(config.model_path):
+            return False
+        return True
     capability = EngineCapability(
         id="strata",
         name="Strata",
@@ -194,6 +258,11 @@ class StrataAdapter(BaseEngineAdapter):
         preset = config.strata_preset.strip()
         if preset:
             return self._preset_launch_spec(argv, preset, config, settings, runtime_dir, uses_cmd=uses_cmd)
+
+        if _is_strata_run_config(config.model_path):
+            run_exe = _resolve_run_config_strata_exe(config.model_path, exe_path)
+            run_prefix, run_uses_cmd = _resolve_strata_prefix(run_exe)
+            return self._run_config_launch_spec(run_prefix, config, runtime_dir, uses_cmd=run_uses_cmd)
 
         model_target = config.model_path
         if model_target:
@@ -270,6 +339,55 @@ class StrataAdapter(BaseEngineAdapter):
             argv=argv,
             cwd=str(runtime_dir),
             env=env,
+            preview_cmd=format_cmd_preview(argv),
+            health_url=f"{base_url}/health",
+            api_base_url=base_url,
+            bind_host=bind_host,
+            external_access=external,
+            external_urls=build_external_urls(bind_host, port, external),
+            warnings=warnings,
+        )
+
+    def _run_config_launch_spec(
+        self,
+        prefix: list[str],
+        config: LaunchConfig,
+        runtime_dir: Path,
+        *,
+        uses_cmd: bool = False,
+    ) -> LaunchSpec:
+        """Start an installed Strata model from its saved JSON run config via `strata serve`."""
+        bind_host, external = resolve_bind_host(config)
+        port = int(config.port)
+        argv = [
+            *prefix,
+            "serve",
+            "--profile",
+            config.model_path,
+            "--host",
+            bind_host,
+            "--port",
+            str(port),
+        ]
+        argv.extend(split_extra_args(config.extra_args))
+        if uses_cmd:
+            _validate_cmd_safe_argv(argv)
+
+        warnings: list[str] = []
+        if external or config.api_key.strip():
+            warnings.append(
+                "`strata serve --profile` usa la configuración guardada de Strata y no aplica `--api-key` desde CLI."
+            )
+            if external:
+                warnings.append(
+                    "El servidor será accesible desde la red local sin API Key desde OmniLLm."
+                )
+
+        host_url = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+        base_url = f"http://{host_url}:{port}"
+        return LaunchSpec(
+            argv=argv,
+            cwd=str(runtime_dir),
             preview_cmd=format_cmd_preview(argv),
             health_url=f"{base_url}/health",
             api_base_url=base_url,
@@ -467,6 +585,29 @@ class StrataAdapter(BaseEngineAdapter):
         exe_prefix, uses_cmd = _resolve_strata_prefix(Path(exe))
 
         runtime_dir.mkdir(parents=True, exist_ok=True)
+        if _is_strata_run_config(model.path):
+            cfg_path = Path(model.path)
+            if not cfg_path.exists() or not cfg_path.is_file():
+                return False, "El archivo de configuración de Strata no existe."
+            run_exe = _resolve_run_config_strata_exe(model.path, Path(exe))
+            exe_prefix, uses_cmd = _resolve_strata_prefix(run_exe)
+            argv = [
+                *exe_prefix,
+                "serve",
+                "--profile",
+                str(cfg_path),
+                "--plan",
+            ]
+            if uses_cmd:
+                try:
+                    _validate_cmd_safe_argv(argv)
+                except ValueError as exc:
+                    return False, str(exc)
+            rc, message = self._run_plan_check(argv, cwd=runtime_dir, timeout=25.0)
+            if rc == 0:
+                return True, ""
+            return False, message or "Strata rechazó el perfil al verificar compatibilidad."
+
         argv = [
             *exe_prefix,
             "launch",

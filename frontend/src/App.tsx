@@ -6,7 +6,6 @@ import {
   Copy,
   Cpu,
   Database,
-  FolderKanban,
   Globe,
   Lock,
   Network,
@@ -21,14 +20,12 @@ import { ContextKernelPage } from './pages/ContextKernelPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { HubPage } from './pages/HubPage'
 import { LauncherPage } from './pages/LauncherPage'
-import { ModelsPage } from './pages/ModelsPage'
 import { RouterPage } from './pages/RouterPage'
 import { SettingsPage } from './pages/SettingsPage'
 import {
   AppSettings,
   ClientConfigResult,
   ClientsStatus,
-  EngineId,
   EngineStatus,
   ExternalClientId,
   LaunchConfig,
@@ -39,15 +36,16 @@ import {
   TelemetrySnapshot,
 } from './types'
 
-type TabId = 'monitor' | 'launcher' | 'models' | 'hub' | 'router' | 'context-kernel' | 'chat' | 'settings'
+type TabId = 'monitor' | 'launcher' | 'hub' | 'router' | 'context-kernel' | 'chat' | 'settings'
 
 // Embedded in the Plataforma shell (`?embedded=1&tab=…`): only the page, without sidebar or update banners. The shell
 // owns the navigation, the agent (MicroHarness) and Context Kernel, so those tabs are not offered here.
 const PARAMS = new URLSearchParams(window.location.search)
 const EMBEDDED = PARAMS.get('embedded') === '1'
-const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'models', 'hub', 'router', 'settings']
+const EMBEDDABLE_TABS: TabId[] = ['monitor', 'launcher', 'hub', 'router', 'settings']
 
 function embeddableTab(value: unknown): TabId | null {
+  if (value === 'models') return 'launcher'
   return EMBEDDABLE_TABS.includes(value as TabId) ? (value as TabId) : null
 }
 
@@ -77,6 +75,7 @@ export function App() {
   const [mhVersion, setMhVersion] = useState('')
   const [mhSource, setMhSource] = useState('')
   const mhFrameRef = useRef<HTMLIFrameElement>(null)
+  const didAutoSelectEngineRef = useRef(false)
   const [tab, setTab] = useState<TabId>(() => (EMBEDDED && embeddableTab(PARAMS.get('tab'))) || 'monitor')
   const [engines, setEngines] = useState<EngineStatus[]>([])
   const [localModels, setLocalModels] = useState<LocalModel[]>([])
@@ -125,6 +124,17 @@ export function App() {
       api.getSystemInfo().catch(() => null),
     ])
     setEngines(eng)
+    if (!didAutoSelectEngineRef.current && eng.length > 0) {
+      didAutoSelectEngineRef.current = true
+      setConfig((prev) => {
+        if (prev.model_path || prev.strata_preset) return prev
+        const cur = eng.find((e) => e.id === prev.engine)
+        if (cur?.installed) return prev
+        const firstInstalled = eng.find((e) => e.installed)
+        if (!firstInstalled) return prev
+        return { ...prev, engine: firstInstalled.id, port: firstInstalled.default_port }
+      })
+    }
     setLocalModels(mods)
     setPresets(pres)
     setSettings(sett)
@@ -262,22 +272,6 @@ export function App() {
     }
   }
 
-  const handleLoadInLauncher = (model: LocalModel, preferredEngine?: EngineId) => {
-    const eng = preferredEngine || model.compatible_engines[0] || 'llamacpp'
-    const engObj = engines.find((e) => e.id === eng)
-    setConfig((prev) => ({
-      ...prev,
-      engine: eng,
-      port: engObj?.default_port ?? prev.port,
-      model_path: model.path,
-      model_name: model.name,
-      mmproj_path: model.mmproj_path || '',
-      vision: model.mmproj_path ? 'gpu' : 'off',
-      kv_cache_type: 'auto',
-    }))
-    setTab('launcher')
-  }
-
   const statusPillClass =
     serverState.status === 'running'
       ? 'pill ok'
@@ -317,10 +311,6 @@ export function App() {
           <button className={`nav-item ${tab === 'launcher' ? 'active' : ''}`} onClick={() => setTab('launcher')}>
             <Rocket size={17} />
             Lanzador
-          </button>
-          <button className={`nav-item ${tab === 'models' ? 'active' : ''}`} onClick={() => setTab('models')}>
-            <FolderKanban size={17} />
-            Modelos Locales
             <span className="nav-badge mono">{localModels.length}</span>
           </button>
           <button className={`nav-item ${tab === 'hub' ? 'active' : ''}`} onClick={() => setTab('hub')}>
@@ -492,6 +482,7 @@ export function App() {
           {tab === 'launcher' && (
             <LauncherPage
               engines={engines}
+              folders={settings.model_folders}
               localModels={localModels}
               presets={presets}
               config={config}
@@ -502,15 +493,6 @@ export function App() {
               onStop={handleStop}
               onPresetsChanged={async () => setPresets(await api.getPresets())}
               onEnginesChanged={refreshAll}
-            />
-          )}
-
-          {tab === 'models' && (
-            <ModelsPage
-              folders={settings.model_folders}
-              models={localModels}
-              onRefresh={refreshAll}
-              onLoadInLauncher={handleLoadInLauncher}
             />
           )}
 

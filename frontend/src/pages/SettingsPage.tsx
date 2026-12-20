@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Download, ExternalLink, FolderOpen, RefreshCw, Save, Settings as SettingsIcon } from 'lucide-react'
 import { api } from '../api'
 import { FileBrowserModal } from '../components/FileBrowserModal'
-import { AppSettings, EngineId, EngineInstallCatalogItem, EngineInstallJob, UpdateState } from '../types'
+import { AppSettings, EngineId, EngineInstallCatalogItem, EngineInstallJob, EngineUpdateStatus, UpdateState } from '../types'
 
 interface SettingsPageProps {
   settings: AppSettings
@@ -52,6 +52,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [savedMsg, setSavedMsg] = useState('')
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
+  const [engineUpdates, setEngineUpdates] = useState<EngineUpdateStatus[]>([])
+  const [checkingEngineUpdates, setCheckingEngineUpdates] = useState(false)
   const [installErr, setInstallErr] = useState('')
   const [updateState, setUpdateState] = useState<UpdateState | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
@@ -73,6 +75,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
     api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
+    api.getEngineUpdates().then(setEngineUpdates).catch(() => {})
     api.getUpdateStatus().then(setUpdateState).catch(() => {})
     api.getUpdateStatus('/api/updates/microharness').then(setMhUpdateState).catch(() => {})
   }, [])
@@ -88,6 +91,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         if (!jobs.some((j) => j.status === 'running')) {
           await onAutodetect()
           setDraft(await api.getSettings())
+          api.getEngineUpdates().then(setEngineUpdates).catch(() => {})
         }
       } catch {
         /* ignore */
@@ -111,6 +115,35 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setInstallJobs(await api.getEngineInstallJobs())
     } catch (e) {
       setInstallErr(e instanceof Error ? e.message : `No se pudo instalar ${eid}`)
+    }
+  }
+
+  const handleCheckEngineUpdates = async () => {
+    setCheckingEngineUpdates(true)
+    setInstallErr('')
+    try {
+      setEngineUpdates(await api.checkEngineUpdates())
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : 'No se pudieron comprobar las actualizaciones de motores')
+    } finally {
+      setCheckingEngineUpdates(false)
+    }
+  }
+
+  const handleUpdateEngine = async (eid: EngineId) => {
+    const upd = engineUpdates.find((u) => u.engine === eid)
+    if (upd) {
+      const ok = window.confirm(
+        `¿Actualizar ${upd.name} (${upd.current_version || '?'} → ${upd.latest_version || 'nueva versión'})?\n\nAcción exacta:\n${upd.command_preview}`,
+      )
+      if (!ok) return
+    }
+    setInstallErr('')
+    try {
+      await api.updateEngine(eid)
+      setInstallJobs(await api.getEngineInstallJobs())
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : `No se pudo actualizar ${eid}`)
     }
   }
 
@@ -152,7 +185,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               Configura la ruta al ejecutable de cada motor o pulsa Autodetectar.
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              className="btn"
+              type="button"
+              disabled={checkingEngineUpdates}
+              onClick={handleCheckEngineUpdates}
+            >
+              <RefreshCw size={14} className={checkingEngineUpdates ? 'spin' : ''} />
+              {checkingEngineUpdates ? 'Comprobando...' : 'Buscar actualizaciones'}
+            </button>
             <button
               className="btn"
               type="button"
@@ -179,11 +221,36 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {engineLabels.map((item) => {
             const cat = installCatalog.find((c) => c.engine === item.key)
+            const upd = engineUpdates.find((u) => u.engine === item.key)
             const runningJob = installJobs.find((j) => j.engine === item.key && j.status === 'running')
             const missing = !(draft.engine_paths[item.key] || '').trim()
             return (
               <div className="field" key={item.key}>
-                <label>{item.label}</label>
+                <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span>{item.label}</span>
+                  {upd?.installed && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      {upd.update_available ? (
+                        <span className="pill warn mono" style={{ fontSize: 10.5, padding: '1px 7px' }} title={upd.notes || ''}>
+                          {upd.current_version || '?'} → {upd.latest_version}
+                        </span>
+                      ) : upd.checked_at > 0 && !upd.error ? (
+                        <span className="pill ok mono" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                          {upd.current_version ? `${upd.current_version} · ` : ''}Al día
+                        </span>
+                      ) : upd.current_version ? (
+                        <span className="pill mono" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                          {upd.current_version}
+                        </span>
+                      ) : null}
+                      {upd.error && (
+                        <span className="pill err" style={{ fontSize: 10.5, padding: '1px 7px' }} title={upd.error}>
+                          Error comprobando
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </label>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
                     className="input mono"
@@ -208,6 +275,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       onClick={() => handleInstall(item.key as EngineId)}
                     >
                       <Download size={14} /> {runningJob ? 'Instalando...' : 'Instalar'}
+                    </button>
+                  )}
+                  {!missing && upd?.update_available && upd.can_update && (
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      disabled={Boolean(runningJob)}
+                      title={upd.command_preview}
+                      onClick={() => handleUpdateEngine(item.key as EngineId)}
+                    >
+                      <RefreshCw size={14} className={runningJob ? 'spin' : ''} />
+                      {runningJob ? 'Actualizando...' : 'Actualizar'}
                     </button>
                   )}
                 </div>

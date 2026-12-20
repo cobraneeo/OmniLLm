@@ -231,7 +231,7 @@ class ProcessManager:
         self._emit_log(f"[omnillm] Proceso finalizado con código {rc}")
         detaches = False
         try:
-            detaches = bool(self._state.engine and get_adapter(self._state.engine).detaches_server)
+            detaches = bool(self._state.engine and get_adapter(self._state.engine).detaches_for_config(self._state.config))
         except Exception:
             detaches = False
         with self._lock:

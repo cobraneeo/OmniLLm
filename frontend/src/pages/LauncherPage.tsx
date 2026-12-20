@@ -5,13 +5,18 @@ import {
   Copy,
   Cpu,
   Download,
+  ExternalLink,
+  Eye,
   FolderOpen,
+  FolderPlus,
   Globe,
+  HardDrive,
   KeyRound,
   Layers,
   Lock,
   Play,
   RefreshCw,
+  Search,
   Sliders,
   Square,
   Terminal,
@@ -27,8 +32,10 @@ import {
   EngineInstallJob,
   EnginePreviewResponse,
   EngineStatus,
+  EngineUpdateStatus,
   LaunchConfig,
   LocalModel,
+  ModelFolder,
   ModelPreset,
   ServerState,
   StrataPreset,
@@ -36,6 +43,7 @@ import {
 
 interface LauncherPageProps {
   engines: EngineStatus[]
+  folders: ModelFolder[]
   localModels: LocalModel[]
   presets: ModelPreset[]
   config: LaunchConfig
@@ -68,6 +76,7 @@ function generateRandomApiKey(): string {
 
 export const LauncherPage: React.FC<LauncherPageProps> = ({
   engines,
+  folders,
   localModels,
   presets,
   config,
@@ -81,16 +90,22 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
 }) => {
   const [compatData, setCompatData] = useState<EngineCompatibleModelsResponse | null>(null)
   const [probingModels, setProbingModels] = useState(false)
+  const [scanningModels, setScanningModels] = useState(false)
   const [probeError, setProbeError] = useState('')
   const [probeNonce, setProbeNonce] = useState(0)
   const forceRefreshRef = useRef(false)
+  const [modelSearch, setModelSearch] = useState('')
+  const [showFolders, setShowFolders] = useState(false)
+  const [newFolder, setNewFolder] = useState('')
   const [preview, setPreview] = useState<EnginePreviewResponse | null>(null)
   const [presetName, setPresetName] = useState('')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
-  const [browserTarget, setBrowserTarget] = useState<'model' | 'mmproj' | null>(null)
+  const [browserTarget, setBrowserTarget] = useState<'model' | 'mmproj' | 'folder' | null>(null)
   const [installCatalog, setInstallCatalog] = useState<EngineInstallCatalogItem[]>([])
   const [installJobs, setInstallJobs] = useState<EngineInstallJob[]>([])
+  const [engineUpdates, setEngineUpdates] = useState<EngineUpdateStatus[]>([])
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [installErr, setInstallErr] = useState('')
   const [strataPresets, setStrataPresets] = useState<StrataPreset[]>([])
   const [strataPresetsErr, setStrataPresetsErr] = useState('')
@@ -98,6 +113,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   useEffect(() => {
     api.getEngineInstallCatalog().then(setInstallCatalog).catch(() => {})
     api.getEngineInstallJobs().then(setInstallJobs).catch(() => {})
+    api.getEngineUpdates().then(setEngineUpdates).catch(() => {})
   }, [])
 
   const hasRunningInstall = installJobs.some((j) => j.status === 'running')
@@ -110,6 +126,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         setInstallJobs(jobs)
         if (!jobs.some((j) => j.status === 'running')) {
           await onEnginesChanged()
+          api.getEngineUpdates().then(setEngineUpdates).catch(() => {})
         }
       } catch {
         /* ignore */
@@ -117,6 +134,62 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     }, 1500)
     return () => clearInterval(id)
   }, [hasRunningInstall, onEnginesChanged])
+
+  const handleCheckEngineUpdates = async () => {
+    setCheckingUpdates(true)
+    setInstallErr('')
+    try {
+      const updates = await api.checkEngineUpdates()
+      setEngineUpdates(updates)
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : 'No se pudieron comprobar las actualizaciones de motores')
+    } finally {
+      setCheckingUpdates(false)
+    }
+  }
+
+  const handleUpdateEngine = async (eid: EngineId) => {
+    const upd = engineUpdates.find((u) => u.engine === eid)
+    if (upd) {
+      const ok = window.confirm(
+        `¿Actualizar ${upd.name} (${upd.current_version || '?'} → ${upd.latest_version || 'nueva versión'})?\n\nAcción exacta:\n${upd.command_preview}`,
+      )
+      if (!ok) return
+    }
+    setInstallErr('')
+    try {
+      await api.updateEngine(eid)
+      setInstallJobs(await api.getEngineInstallJobs())
+    } catch (e) {
+      setInstallErr(e instanceof Error ? e.message : `No se pudo actualizar ${eid}`)
+    }
+  }
+
+  const updatableEngines = useMemo(
+    () =>
+      engineUpdates.filter((u) => {
+        const eng = engines.find((e) => e.id === u.engine)
+        return Boolean(eng?.installed && u.update_available && u.can_update)
+      }),
+    [engineUpdates, engines],
+  )
+
+  const handleUpdateAllEngines = async () => {
+    if (updatableEngines.length === 0) return
+    const summary = updatableEngines
+      .map((u) => `- ${u.name}: ${u.current_version || '?'} → ${u.latest_version} (${u.command_preview})`)
+      .join('\n')
+    if (!window.confirm(`¿Actualizar ${updatableEngines.length} motor(es)?\n\n${summary}`)) return
+    setInstallErr('')
+    for (const upd of updatableEngines) {
+      try {
+        await api.updateEngine(upd.engine)
+      } catch (e) {
+        setInstallErr(e instanceof Error ? e.message : `No se pudo actualizar ${upd.engine}`)
+      }
+    }
+    setInstallJobs(await api.getEngineInstallJobs().catch(() => []))
+  }
 
   const handleInstallEngine = async (eid: EngineId) => {
     const cat = installCatalog.find((c) => c.engine === eid)
@@ -141,6 +214,12 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     [engines, config.engine],
   )
   const cap = activeEngine?.capability
+  const activeEngineInstalled = Boolean(activeEngine?.installed)
+  const activeEngineBinary = activeEngine?.binary_path ?? ''
+  const localModelsKey = useMemo(
+    () => localModels.map((m) => `${m.id}:${m.size_bytes}`).join('|'),
+    [localModels],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -168,12 +247,24 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
     return () => {
       cancelled = true
     }
-  }, [config.engine, localModels, engines, probeNonce])
+  }, [config.engine, activeEngineInstalled, activeEngineBinary, localModelsKey, probeNonce])
 
   const compatibleModels = useMemo(
     () => (compatData?.engine === config.engine ? compatData.compatible_models : []),
     [compatData, config.engine],
   )
+
+  const filteredCompatibleModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase()
+    if (!q) return compatibleModels
+    return compatibleModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.path.toLowerCase().includes(q) ||
+        m.quantization.toLowerCase().includes(q) ||
+        m.folder.toLowerCase().includes(q),
+    )
+  }, [compatibleModels, modelSearch])
 
   const relevantRejected = useMemo(() => {
     if (!compatData || compatData.engine !== config.engine) return []
@@ -194,18 +285,68 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }, [config])
 
   const selectEngine = (eid: EngineId) => {
+    if (eid === config.engine) return
     const eng = engines.find((e) => e.id === eid)
-    setConfig((prev) => {
-      const wasScannedModel = localModels.some((m) => m.path === prev.model_path)
-      return {
-        ...prev,
-        engine: eid,
-        port: eng?.default_port ?? prev.port,
-        kv_cache_type: 'auto',
-        kv_cache_type_v: '',
-        ...(wasScannedModel ? { model_path: '', model_name: '', mmproj_path: '' } : {}),
+    setModelSearch('')
+    setConfig((prev) => ({
+      ...prev,
+      engine: eid,
+      port: eng?.default_port ?? prev.port,
+      model_path: '',
+      model_name: '',
+      mmproj_path: '',
+      strata_preset: '',
+      strata_preset_access: '',
+      strata_preset_listen: '',
+      vision: 'off',
+      kv_cache_type: 'auto',
+      kv_cache_type_v: '',
+    }))
+  }
+
+  const handleScanModels = async () => {
+    setScanningModels(true)
+    setProbeError('')
+    try {
+      await api.rescanModels()
+      await onEnginesChanged()
+      if (config.engine === 'strata') {
+        setStrataPresetsErr('')
+        api
+          .getStrataPresets()
+          .then(setStrataPresets)
+          .catch((e: unknown) => setStrataPresetsErr(e instanceof Error ? e.message : String(e)))
       }
-    })
+      forceRefreshRef.current = true
+      setProbeNonce((n) => n + 1)
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : 'No se pudieron escanear los modelos locales')
+    } finally {
+      setScanningModels(false)
+    }
+  }
+
+  const handleAddFolder = async (pathStr: string) => {
+    const trimmed = pathStr.trim()
+    if (!trimmed) return
+    try {
+      await api.addFolder(trimmed)
+      setNewFolder('')
+      await onEnginesChanged()
+      setProbeNonce((n) => n + 1)
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : 'No se pudo añadir la carpeta')
+    }
+  }
+
+  const handleRemoveFolder = async (pathStr: string) => {
+    try {
+      await api.removeFolder(pathStr)
+      await onEnginesChanged()
+      setProbeNonce((n) => n + 1)
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : 'No se pudo quitar la carpeta')
+    }
   }
 
   useEffect(() => {
@@ -247,6 +388,10 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
   }
 
   const usingStrataPreset = config.engine === 'strata' && !!config.strata_preset
+  const usingStrataRunConfig =
+    config.engine === 'strata' &&
+    !usingStrataPreset &&
+    config.model_path.trim().toLowerCase().endsWith('.json')
   const selectedStrataPreset = usingStrataPreset
     ? strataPresets.find((p) => p.name === config.strata_preset)
     : undefined
@@ -270,8 +415,8 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
       strata_preset_listen: '',
       model_path: found.path,
       model_name: found.name,
-      mmproj_path: found.mmproj_path || prev.mmproj_path,
-      vision: found.mmproj_path && prev.vision === 'off' ? 'gpu' : prev.vision,
+      mmproj_path: found.mmproj_path || '',
+      vision: found.mmproj_path ? (prev.vision === 'off' ? 'gpu' : prev.vision) : 'off',
     }))
   }
 
@@ -350,7 +495,27 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
               Elige el backend que ejecutará el modelo. Los parámetros inferiores se adaptan automáticamente.
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={checkingUpdates}
+              onClick={handleCheckEngineUpdates}
+            >
+              <RefreshCw size={13} className={checkingUpdates ? 'spin' : ''} />
+              {checkingUpdates ? 'Comprobando...' : 'Buscar actualizaciones'}
+            </button>
+            {updatableEngines.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={hasRunningInstall}
+                onClick={handleUpdateAllEngines}
+              >
+                <Download size={13} />
+                Actualizar todos ({updatableEngines.length})
+              </button>
+            )}
             {presets.length > 0 && (
               <select
                 className="select"
@@ -376,6 +541,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           {engines.map((eng) => {
             const selected = eng.id === config.engine
             const cat = installCatalog.find((c) => c.engine === eng.id)
+            const upd = engineUpdates.find((u) => u.engine === eng.id)
             const job = installJobs.find((j) => j.engine === eng.id && j.status === 'running')
             return (
               <div
@@ -395,10 +561,53 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                     {eng.installed ? (eng.wsl_enabled ? 'WSL2' : 'Listo') : 'No instalado'}
                   </span>
                 </div>
+                {eng.installed && (upd?.current_version || eng.version) && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--text-muted)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        maxWidth: '100%',
+                      }}
+                      title={eng.version || upd?.current_version}
+                    >
+                      v{(upd?.current_version || eng.version).replace(/^v/i, '')}
+                    </span>
+                    {upd?.update_available ? (
+                      <span
+                        className="pill warn mono"
+                        style={{ fontSize: 10.5, padding: '1px 7px' }}
+                        title={upd.notes || `${upd.current_version} → ${upd.latest_version}`}
+                      >
+                        Nueva: {upd.latest_version}
+                      </span>
+                    ) : upd && upd.checked_at > 0 && !upd.error ? (
+                      <span className="pill ok" style={{ fontSize: 10.5, padding: '1px 7px' }}>
+                        Al día
+                      </span>
+                    ) : upd?.error ? (
+                      <span className="pill err" style={{ fontSize: 10.5, padding: '1px 7px' }} title={upd.error}>
+                        Error
+                      </span>
+                    ) : null}
+                  </div>
+                )}
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
                   {eng.capability.tagline}
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 'auto' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 'auto', flexWrap: 'wrap' }}>
                   <div className="chip-row">
                     {eng.supported_formats.map((f) => (
                       <span key={f} className="chip mono">
@@ -421,6 +630,34 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                       {job ? 'Instalando...' : 'Instalar'}
                     </button>
                   )}
+                  {eng.installed && upd?.update_available && upd.can_update && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={Boolean(job)}
+                      title={upd.command_preview}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        handleUpdateEngine(eng.id)
+                      }}
+                    >
+                      <RefreshCw size={12} className={job ? 'spin' : ''} />
+                      {job ? 'Actualizando...' : 'Actualizar'}
+                    </button>
+                  )}
+                  {eng.installed && upd?.update_available && !upd.can_update && upd.release_url && (
+                    <a
+                      href={upd.release_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn btn-sm"
+                      style={{ textDecoration: 'none' }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <ExternalLink size={12} />
+                      Ver release
+                    </a>
+                  )}
                 </div>
               </div>
             )
@@ -437,7 +674,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           <div style={{ marginTop: 12, border: '1px solid var(--border-subtle)', borderRadius: 10, padding: '10px 12px', background: 'rgba(0,0,0,0.25)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
               <span className="mono" style={{ fontSize: 12 }}>
-                Instalador ({installJobs[0].engine}) · estado:{' '}
+                {installJobs[0].action === 'update' ? 'Actualizador' : 'Instalador'} ({installJobs[0].engine}) · estado:{' '}
                 <strong style={{ color: installJobs[0].status === 'completed' ? 'var(--emerald)' : installJobs[0].status === 'failed' ? 'var(--rose)' : 'var(--cyan)' }}>
                   {installJobs[0].status}
                 </strong>
@@ -453,36 +690,113 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
         )}
       </div>
 
-      {/* 2. Model selection + presets */}
+      {/* 2. Model selection + folders + scan */}
       <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">
-            <Layers size={16} color="var(--violet)" />
-            2. Seleccionar Modelo ({probingModels ? 'verificando...' : `${compatibleModels.length} compatibles`})
-          </h3>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={probingModels}
-            onClick={() => {
-              forceRefreshRef.current = true
-              setProbeNonce((n) => n + 1)
-            }}
-          >
-            <RefreshCw size={13} />
-            {probingModels ? 'Verificando...' : 'Re-verificar'}
-          </button>
+        <div className="card-header" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <h3 className="card-title">
+              <Layers size={16} color="var(--violet)" />
+              2. Seleccionar Modelo
+              <span
+                className={`pill ${scanningModels || probingModels ? 'info' : compatibleModels.length > 0 ? 'ok' : ''}`}
+                style={{ fontSize: 11.5, padding: '2px 9px' }}
+              >
+                {scanningModels || probingModels
+                  ? 'Escaneando...'
+                  : `${compatibleModels.length} compatibles con ${activeEngine?.name ?? config.engine}`}
+              </span>
+            </h3>
+            <p className="section-subtitle">
+              Modelos compatibles filtrados automáticamente para {activeEngine?.name ?? config.engine}.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${showFolders ? 'btn-primary' : ''}`}
+              onClick={() => setShowFolders((v) => !v)}
+            >
+              <HardDrive size={14} />
+              Carpetas ({folders.length})
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={scanningModels || probingModels}
+              onClick={handleScanModels}
+            >
+              <RefreshCw size={14} className={scanningModels || probingModels ? 'spin' : ''} />
+              {scanningModels || probingModels ? 'Escaneando...' : 'Escanear modelos'}
+            </button>
+          </div>
         </div>
 
-        {config.engine === 'strata' && (
+        {(showFolders || folders.length === 0) && (
+          <div
+            style={{
+              marginBottom: 14,
+              padding: 12,
+              borderRadius: 10,
+              border: '1px solid var(--border-subtle)',
+              background: 'rgba(255,255,255,0.02)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <input
+                className="input mono"
+                style={{ flex: 1, minWidth: 240 }}
+                placeholder="Pega una ruta de carpeta de modelos..."
+                value={newFolder}
+                onChange={(e) => setNewFolder(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleAddFolder(newFolder)}
+              />
+              <button className="btn btn-sm" type="button" onClick={() => handleAddFolder(newFolder)}>
+                Añadir ruta
+              </button>
+              <button className="btn btn-sm" type="button" onClick={() => setBrowserTarget('folder')}>
+                <FolderPlus size={14} />
+                Añadir carpeta...
+              </button>
+            </div>
+            {folders.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                No hay carpetas configuradas. Añade una carpeta donde guardes tus modelos.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                {folders.map((f) => (
+                  <div key={f.path} className="pill" style={{ gap: 8 }}>
+                    <strong style={{ color: 'var(--text-primary)' }}>{f.label || f.path}</strong>
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {f.path}
+                    </span>
+                    <button
+                      type="button"
+                      title="Quitar carpeta"
+                      style={{ background: 'none', border: 'none', color: 'var(--rose)', cursor: 'pointer', display: 'flex', padding: 0 }}
+                      onClick={() => handleRemoveFolder(f.path)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {config.engine === 'strata' && (strataPresets.length > 0 || strataPresetsErr) && (
           <div className="field" style={{ marginBottom: 14 }}>
-            <label>Preset guardado en Strata (modelos oficiales: elige por nombre, no por ruta)</label>
+            <label>Preset guardado en Strata (opcional)</label>
             <select
               className="select"
               value={config.strata_preset || ''}
               onChange={(e) => selectStrataPreset(e.target.value)}
             >
-              <option value="">-- Sin preset: usar un archivo de modelo --</option>
+              <option value="">-- Sin preset: elegir un modelo de la lista --</option>
               {strataPresets.map((p) => (
                 <option key={p.name} value={p.name}>
                   {p.name} · {p.model || p.family}
@@ -495,11 +809,6 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
             {strataPresetsErr && (
               <span style={{ fontSize: 12, color: 'var(--rose)' }}>{strataPresetsErr}</span>
             )}
-            {!strataPresetsErr && strataPresets.length === 0 && (
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                No hay presets: créalos con <code>strata launch</code> o <code>--save-preset NOMBRE</code>.
-              </span>
-            )}
             {usingStrataPreset && (
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 Se arranca con los ajustes del preset
@@ -511,32 +820,133 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           </div>
         )}
 
-        <div className="form-grid" style={{ gridTemplateColumns: '1.4fr 1fr auto' }}>
-          <div className="field">
-            <label>Modelo compatible verificado con {activeEngine?.name ?? config.engine}</label>
-            <select
-              className="select"
-              disabled={probingModels}
-              value={!probingModels && compatibleModels.some((m) => m.path === config.model_path) ? config.model_path : ''}
-              onChange={(e) => selectLocalModel(e.target.value)}
-            >
-              <option value="">
-                {probingModels
-                  ? `Verificando modelos compatibles con ${activeEngine?.name ?? config.engine}...`
-                  : compatData && !compatData.engine_installed
-                    ? `-- ${activeEngine?.name ?? config.engine} no está instalado --`
-                    : compatibleModels.length === 0
-                      ? `-- No hay modelos compatibles verificados para ${activeEngine?.name ?? config.engine} --`
-                      : '-- Elige un modelo compatible verificado o escribe ruta/repo --'}
-              </option>
-              {compatibleModels.map((m) => (
-                <option key={m.id} value={m.path}>
-                  [{m.folder}] {m.name} ({m.quantization || m.format.toUpperCase()} · {formatBytes(m.size_bytes)})
-                </option>
-              ))}
-            </select>
+        {compatibleModels.length > 0 && (
+          <div style={{ position: 'relative', maxWidth: 340, marginBottom: 12 }}>
+            <Search size={13} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--text-muted)' }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 30 }}
+              placeholder="Buscar modelo compatible o quant..."
+              value={modelSearch}
+              onChange={(e) => setModelSearch(e.target.value)}
+            />
           </div>
+        )}
 
+        <div className="table-wrap" style={{ marginBottom: 14 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Modelo</th>
+                <th>Origen</th>
+                <th>Formato / Quant</th>
+                <th>Tamaño</th>
+                <th style={{ textAlign: 'right' }}>Acción</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scanningModels || probingModels ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 24 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <RefreshCw size={14} className="spin" />
+                      Verificando modelos compatibles con {activeEngine?.name ?? config.engine}...
+                    </span>
+                  </td>
+                </tr>
+              ) : compatData && !compatData.engine_installed ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
+                    {activeEngine?.name ?? config.engine} no está instalado.
+                    {compatData.engine_notes ? ` ${compatData.engine_notes}` : ''}
+                  </td>
+                </tr>
+              ) : filteredCompatibleModels.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
+                    {compatibleModels.length === 0
+                      ? `No hay modelos compatibles con ${activeEngine?.name ?? config.engine}. Pulsa "Escanear modelos", añade una carpeta o elige un archivo manualmente.`
+                      : 'Ningún modelo compatible coincide con tu búsqueda.'}
+                  </td>
+                </tr>
+              ) : (
+                filteredCompatibleModels.map((m) => {
+                  const isSelected = !usingStrataPreset && config.model_path === m.path
+                  return (
+                    <tr
+                      key={m.id}
+                      className={`model-row-clickable ${isSelected ? 'model-row-selected' : ''}`}
+                      onClick={() => selectLocalModel(m.path)}
+                    >
+                      <td>
+                        <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {m.name}
+                          {m.mmproj_path && (
+                            <span className="pill info" style={{ padding: '1px 6px', fontSize: 10.5 }} title={m.mmproj_path}>
+                              <Eye size={11} /> Visión
+                            </span>
+                          )}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          {m.path}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="pill">{m.folder}</span>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="pill violet mono">{m.format.toUpperCase()}</span>
+                          {m.quantization && <span className="pill ok mono">{m.quantization}</span>}
+                          {m.shard_count > 1 && <span className="pill mono">{m.shard_count} shards</span>}
+                        </div>
+                      </td>
+                      <td className="mono">{m.size_bytes > 0 ? formatBytes(m.size_bytes) : 'Registry'}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${isSelected ? 'btn-primary' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            selectLocalModel(m.path)
+                          }}
+                        >
+                          {isSelected ? (
+                            <>
+                              <CheckCircle2 size={13} />
+                              Seleccionado
+                            </>
+                          ) : (
+                            'Seleccionar'
+                          )}
+                        </button>
+                      </td>
+                    </tr>
+                  )
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {usingStrataRunConfig && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: '9px 12px',
+              borderRadius: 8,
+              border: '1px solid rgba(167, 139, 250, 0.35)',
+              background: 'rgba(167, 139, 250, 0.08)',
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+            }}
+          >
+            Este modelo instalado de Strata se inicia mediante <code className="mono">strata serve --profile</code>{' '}
+            usando su configuración guardada en Strata. Desde esta página se aplican Host, Puerto y Argumentos extra.
+          </div>
+        )}
+
+        <div className="form-grid" style={{ gridTemplateColumns: '1fr auto' }}>
           <div className="field">
             <label>Ruta local o Repo HuggingFace / Tag Ollama</label>
             <input
@@ -549,7 +959,15 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
                     : 'Ruta completa al modelo...'
               }
               value={config.model_path}
-              onChange={(e) => setConfig((prev) => ({ ...prev, model_path: e.target.value, strata_preset: '' }))}
+              onChange={(e) =>
+                setConfig((prev) => ({
+                  ...prev,
+                  model_path: e.target.value,
+                  strata_preset: '',
+                  strata_preset_access: '',
+                  strata_preset_listen: '',
+                }))
+              }
             />
           </div>
 
@@ -568,13 +986,7 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
           </div>
         )}
 
-        {!probeError && !probingModels && compatData && !compatData.engine_installed && compatData.engine_notes && (
-          <div style={{ marginTop: 10, fontSize: 12, color: 'var(--text-muted)' }}>
-            {compatData.engine_notes}
-          </div>
-        )}
-
-        {!probeError && !probingModels && relevantRejected.length > 0 && (
+        {!probeError && !scanningModels && !probingModels && relevantRejected.length > 0 && (
           <details style={{ marginTop: 10, fontSize: 12, color: 'var(--text-secondary)' }}>
             <summary style={{ cursor: 'pointer', userSelect: 'none' }}>
               {relevantRejected.length} archivo(s) de formato compatible descartado(s) al probar la carga
@@ -1361,24 +1773,43 @@ export const LauncherPage: React.FC<LauncherPageProps> = ({
 
       <FileBrowserModal
         open={browserTarget !== null}
-        mode="file"
+        mode={browserTarget === 'folder' ? 'folder' : 'file'}
         title={
-          browserTarget === 'mmproj'
-            ? 'Seleccionar proyector de visión (mmproj.gguf)'
-            : 'Seleccionar archivo de modelo (.basalt / .gguf / .strata)'
+          browserTarget === 'folder'
+            ? 'Seleccionar carpeta con modelos locales'
+            : browserTarget === 'mmproj'
+              ? 'Seleccionar proyector de visión (mmproj.gguf)'
+              : 'Seleccionar archivo de modelo (.basalt / .gguf / .strata / .json)'
         }
         initialPath={
-          browserTarget === 'mmproj'
-            ? config.mmproj_path || config.model_path
-            : config.model_path
+          browserTarget === 'folder'
+            ? folders[0]?.path || ''
+            : browserTarget === 'mmproj'
+              ? config.mmproj_path || config.model_path
+              : config.model_path
         }
-        extensions={browserTarget === 'mmproj' ? '.gguf' : '.basalt,.gguf,.strata,.safetensors,.bin'}
+        extensions={
+          browserTarget === 'folder'
+            ? ''
+            : browserTarget === 'mmproj'
+              ? '.gguf'
+              : '.basalt,.gguf,.strata,.safetensors,.bin,.json'
+        }
         onSelect={(chosen) => {
-          if (browserTarget === 'mmproj') {
+          if (browserTarget === 'folder') {
+            handleAddFolder(chosen)
+          } else if (browserTarget === 'mmproj') {
             setConfig((prev) => ({ ...prev, mmproj_path: chosen }))
           } else {
             const name = chosen.split(/[\\/]/).pop() || ''
-            setConfig((prev) => ({ ...prev, model_path: chosen, model_name: name }))
+            setConfig((prev) => ({
+              ...prev,
+              model_path: chosen,
+              model_name: name,
+              strata_preset: '',
+              strata_preset_access: '',
+              strata_preset_listen: '',
+            }))
           }
         }}
         onClose={() => setBrowserTarget(null)}

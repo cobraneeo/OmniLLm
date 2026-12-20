@@ -474,6 +474,7 @@ export interface EngineInstallCatalogItem {
 export interface EngineInstallJob {
   id: string
   engine: EngineId
+  action?: 'install' | 'update'
   status: 'running' | 'completed' | 'failed'
   command_preview: string
   logs: string[]
@@ -481,6 +482,22 @@ export interface EngineInstallJob {
   error: string
   started_at: number
   finished_at: number | null
+}
+
+export interface EngineUpdateStatus {
+  engine: EngineId
+  name: string
+  installed: boolean
+  current_version: string
+  latest_version: string
+  update_available: boolean
+  can_update: boolean
+  method: string
+  command_preview: string
+  release_url: string
+  checked_at: number
+  error: string
+  notes: string
 }
 
 export interface ProviderUserConfig {
