@@ -6,6 +6,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -24,7 +25,12 @@ from backend.config_store import DATA_DIR, bundle_root, is_frozen  # noqa: E402
 from backend.engines.base import get_lan_ipv4_addresses  # noqa: E402
 from backend.main import app  # noqa: E402
 import micro_harness.local_only as _mh_local_only  # noqa: E402
-from micro_harness.local_only import build_allowed_origins, is_loopback_host  # noqa: E402
+from micro_harness.local_only import (  # noqa: E402
+    build_allowed_origins,
+    is_loopback_host,
+    print_lan_access_banner,
+    resolve_lan_tls_config,
+)
 
 EDGE_PATHS = [
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
@@ -84,13 +90,23 @@ def find_free_port(host: str, preferred: int, strict: bool = False, max_tries: i
     return preferred
 
 
-def wait_for_server(url: str, timeout: float = 20.0, auth_token: str = "") -> bool:
+def wait_for_server(
+    url: str,
+    timeout: float = 20.0,
+    auth_token: str = "",
+    cafile: str | Path | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    ssl_ctx = None
+    if url.startswith("https://"):
+        ssl_ctx = ssl.create_default_context()
+        if cafile:
+            ssl_ctx.load_verify_locations(cafile=str(cafile))
     while time.monotonic() < deadline:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=1.5, context=ssl_ctx) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
@@ -189,6 +205,8 @@ def main() -> None:
         action="store_true",
         help="Allow accessing OmniLLm web UI from other devices on the LAN (binds 0.0.0.0)",
     )
+    parser.add_argument("--ssl-certfile", default="", help="Path to TLS certificate PEM file")
+    parser.add_argument("--ssl-keyfile", default="", help="Path to TLS private key PEM file")
     args = parser.parse_args()
 
     effective_host = args.host
@@ -199,39 +217,49 @@ def main() -> None:
     # (The middleware reads the variable when the server starts, after `app` was created.)
     extra_hosts = [h for h in os.environ.get("OMNILLM_ALLOWED_HOSTS", "").split(",") if h.strip()]
     allowed = [*extra_hosts, effective_host]
+    is_lan_mode = args.allow_external or not is_loopback_host(effective_host)
+    lan_ips = get_lan_ipv4_addresses() if effective_host in ("0.0.0.0", "::") or is_lan_mode else []
     if effective_host in ("0.0.0.0", "::"):
-        allowed.extend(get_lan_ipv4_addresses())
+        allowed.extend(lan_ips)
     os.environ["OMNILLM_ALLOWED_HOSTS"] = ",".join(dict.fromkeys(allowed))
 
     probe_host = "127.0.0.1" if effective_host in ("0.0.0.0", "::", "") else effective_host
     port = find_free_port(probe_host, args.port, strict=args.strict_port)
-    url = f"http://{probe_host}:{port}/"
-    health_url = f"http://{probe_host}:{port}/api/system/info"
-
-    extra_origins = [o for o in os.environ.get("OMNILLM_ALLOWED_ORIGINS", "").split(",") if o.strip()]
-    origin_hosts = [*allowed, probe_host, "127.0.0.1", "localhost", "::1"]
-    os.environ["OMNILLM_ALLOWED_ORIGINS"] = ",".join(
-        dict.fromkeys([*extra_origins, *build_allowed_origins(origin_hosts, port)])
-    )
 
     lan_token = os.environ.get("OMNILLM_LAN_TOKEN", "").strip()
     _install_log_filter = getattr(_mh_local_only, "install_uvicorn_token_log_filter", None)
     if callable(_install_log_filter):
         _install_log_filter(env_vars=("OMNILLM_LAN_TOKEN", "MICROHARNESS_LAN_TOKEN"))
 
-    if args.allow_external or not is_loopback_host(effective_host):
+    tls_info = None
+    if is_lan_mode:
         if not lan_token:
             lan_token = secrets.token_urlsafe(32)
             os.environ["OMNILLM_LAN_TOKEN"] = lan_token
-        lan_urls = [f"http://{ip}:{port}/" for ip in get_lan_ipv4_addresses()]
-        url = f"http://{probe_host}:{port}/"
-        print(
-            f"[AVISO DE SEGURIDAD] OmniLLm escuchando en red externa ({effective_host}:{port}). "
-            f"Se requiere token LAN para acceder (introdúcelo en el formulario de acceso /_lan_auth). "
-            f"Token LAN: {lan_token} | URL local: {url}"
-            + (f" | URLs LAN: {', '.join(lan_urls)}" if lan_urls else ""),
-            flush=True,
+        tls_info = resolve_lan_tls_config(
+            DATA_DIR / "tls",
+            extra_hosts=[*allowed, probe_host, *lan_ips],
+            no_tls=False,
+            ssl_certfile=args.ssl_certfile,
+            ssl_keyfile=args.ssl_keyfile,
         )
+        if tls_info is None:
+            raise SystemExit(
+                "No se pudo crear el certificado TLS: OmniLLm no se expone en red local sin cifrar."
+            )
+
+    scheme = "https" if tls_info else "http"
+    url = f"{scheme}://{probe_host}:{port}/"
+    health_url = f"{scheme}://{probe_host}:{port}/api/system/info"
+
+    extra_origins = [o for o in os.environ.get("OMNILLM_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    origin_hosts = [*allowed, probe_host, "127.0.0.1", "localhost", "::1"]
+    os.environ["OMNILLM_ALLOWED_ORIGINS"] = ",".join(
+        dict.fromkeys([*extra_origins, *build_allowed_origins(origin_hosts, port, schemes=(scheme,))])
+    )
+
+    if is_lan_mode:
+        print_lan_access_banner("OmniLLm", effective_host, probe_host, port, lan_token, tls_info)
 
     frozen = is_frozen()
     # When frozen with console=False, sys.stdout/stderr may be None; disable uvicorn's tty log formatter
@@ -241,6 +269,9 @@ def main() -> None:
         "log_level": "warning" if frozen else "info",
         "ws": "websockets",
     }
+    if tls_info:
+        uv_kwargs["ssl_certfile"] = str(tls_info[0])
+        uv_kwargs["ssl_keyfile"] = str(tls_info[1])
     if frozen:
         uv_kwargs["log_config"] = None
     uv_config = uvicorn.Config(app, **uv_kwargs)
@@ -272,7 +303,7 @@ def main() -> None:
     server_thread = threading.Thread(target=server.run, daemon=True)
     server_thread.start()
 
-    if not wait_for_server(health_url, timeout=20.0, auth_token=lan_token):
+    if not wait_for_server(health_url, timeout=20.0, auth_token=lan_token, cafile=tls_info[0] if tls_info else None):
         server.should_exit = True
         raise SystemExit("OmniLLm backend failed to start in time.")
 

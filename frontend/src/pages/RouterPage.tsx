@@ -389,7 +389,7 @@ export const RouterPage: React.FC = () => {
       setNewClient({ id: '', name: '', nda: false })
     })
 
-  const routerUrl = status?.url || `http://127.0.0.1:${port}/v1`
+  const routerUrl = status?.url || `${lan ? 'https' : 'http'}://127.0.0.1:${port}/v1`
 
   return (
     <>
@@ -414,7 +414,7 @@ export const RouterPage: React.FC = () => {
           </button>
         </div>
 
-        {error && <div className="alert-banner" style={{ marginBottom: 12 }}>{error}</div>}
+        {(error || status?.error) && <div className="alert-banner" style={{ marginBottom: 12 }}>{error || status?.error}</div>}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <label className="toggle-row">
@@ -487,9 +487,22 @@ export const RouterPage: React.FC = () => {
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
             {savedLan ? (
-              <span className="pill warn" title="Cada equipo necesita su clave. Las peticiones viajan sin cifrar por la red local: úsalo sólo entre equipos de la compañía.">
-                <Network size={12} /> Escucha en la red local: {(status?.config.allowed_hosts || []).join(', ') || 'sin nombres permitidos'}
-              </span>
+              <>
+                <span className="pill ok" title="Cada equipo necesita su clave omk_ y el tráfico viaja cifrado con HTTPS (TLS).">
+                  <Lock size={12} /> HTTPS en red local: {(status?.config.allowed_hosts || []).join(', ') || 'sin nombres permitidos'}
+                </span>
+                {status?.tls_fingerprint && (
+                  <button
+                    type="button"
+                    className="pill info mono"
+                    style={{ cursor: 'pointer', fontSize: 11.5 }}
+                    onClick={() => navigator.clipboard?.writeText(status.tls_fingerprint || '')}
+                    title="Copiar huella SHA-256 del certificado TLS para fijarla en el cliente remoto"
+                  >
+                    TLS SHA-256: {status.tls_fingerprint} <Copy size={11} />
+                  </button>
+                )}
+              </>
             ) : (
               <span className="pill">
                 <Lock size={12} /> Solo escucha en este equipo (127.0.0.1)
