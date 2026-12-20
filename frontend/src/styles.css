@@ -567,6 +567,27 @@ tr:hover td {
   background: rgba(255, 255, 255, 0.02);
 }
 
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+.model-row-selected td {
+  background: rgba(34, 211, 238, 0.10);
+}
+
+tr.model-row-clickable {
+  cursor: pointer;
+}
+
 /* Console */
 .console-box {
   background: #06080d;

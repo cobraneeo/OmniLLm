@@ -27,6 +27,27 @@ from backend.services.model_scanner import (
 )
 
 
+def _probe_ollama_version(exe_path: Path) -> str:
+    """Extract clean version from `ollama --version`, ignoring daemon warnings."""
+    try:
+        res = subprocess.run(
+            [str(exe_path), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        m = re.search(r"(?:ollama|client)\s+version\s+is\s+([0-9][^\s]*)", combined, re.IGNORECASE)
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return run_version_probe([str(exe_path), "--version"])
+
+
 class OllamaAdapter(BaseEngineAdapter):
     capability = EngineCapability(
         id="ollama",
@@ -48,7 +69,7 @@ class OllamaAdapter(BaseEngineAdapter):
         version = ""
         notes = ""
         if installed and p is not None:
-            version = run_version_probe([str(p), "--version"])
+            version = _probe_ollama_version(p)
         else:
             if sys.platform == "win32":
                 notes = "Instala Ollama o configura la ruta a ollama.exe en Ajustes"

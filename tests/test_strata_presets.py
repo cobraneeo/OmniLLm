@@ -112,3 +112,119 @@ def test_list_presets_reports_strata_errors(monkeypatch):
     monkeypatch.setattr(strata.subprocess, "run", run)
     with pytest.raises(RuntimeError):
         strata.list_presets(_settings())
+
+
+def test_strata_run_config_launch_spec_and_detach(tmp_path: Path):
+    cfg_path = tmp_path / "strata-inkling-2-mini-sq-15.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+
+    adapter = get_adapter("strata")
+    cfg = LaunchConfig(
+        engine="strata",
+        model_path=str(cfg_path),
+        host="127.0.0.1",
+        port=8085,
+        parallel=4,
+        extra_args="--offline",
+    )
+    spec = adapter.build_launch_spec(cfg, _settings(), tmp_path)
+    assert spec.argv[1:] == [
+        "serve",
+        "--profile",
+        str(cfg_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8085",
+        "--offline",
+    ]
+    assert spec.api_base_url == "http://127.0.0.1:8085"
+    assert spec.health_url == "http://127.0.0.1:8085/health"
+    assert adapter.detaches_for_config(cfg) is False
+    assert adapter.detaches_for_config(LaunchConfig(engine="strata", strata_preset="Qwen4-LAN")) is True
+    assert adapter.detaches_for_config(LaunchConfig(engine="strata", model_path="/tmp/m.strata")) is True
+    assert adapter.detaches_for_config(None) is True
+
+
+def test_strata_run_config_warning_for_external_or_api_key(tmp_path: Path):
+    cfg_path = tmp_path / "strata-model.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+    adapter = get_adapter("strata")
+    cfg = LaunchConfig(
+        engine="strata",
+        model_path=str(cfg_path),
+        allow_external=True,
+        api_key="secret-key",
+        port=8080,
+    )
+    spec = adapter.build_launch_spec(cfg, _settings(), tmp_path)
+    assert spec.external_access is True
+    assert any("strata serve --profile" in w for w in spec.warnings)
+
+
+def test_strata_probe_model_uses_serve_plan_for_run_config(monkeypatch, tmp_path: Path):
+    from backend.models import LocalModel
+
+    cfg_path = tmp_path / "strata-qwen4.json"
+    cfg_path.write_text("{}", encoding="utf-8")
+
+    seen_argv: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen_argv.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout=b'{"plan":{}}', stderr=b"")
+
+    monkeypatch.setattr(strata.subprocess, "run", fake_run)
+
+    adapter = get_adapter("strata")
+    model = LocalModel(
+        id="st1",
+        name="qwen4",
+        path=str(cfg_path),
+        folder="Strata",
+        format="strata",
+        compatible_engines=["strata"],
+    )
+    ok, reason = adapter.probe_model(model, _settings(), tmp_path)
+    assert ok is True
+    assert reason == ""
+    assert seen_argv[0][1:] == ["serve", "--profile", str(cfg_path), "--plan"]
+
+    missing = model.model_copy(update={"path": str(tmp_path / "does-not-exist.json")})
+    ok_miss, reason_miss = adapter.probe_model(missing, _settings(), tmp_path)
+    assert ok_miss is False
+    assert "no existe" in reason_miss.lower()
+
+
+def test_strata_run_config_prefers_newer_cwd_control_binary(tmp_path: Path):
+    import os
+
+    old_root = tmp_path / "old"
+    (old_root / "bin").mkdir(parents=True)
+    old_bin = old_root / "bin" / "strata"
+    old_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(old_bin, 0o755)
+    (old_root / "VERSION").write_text("0.1.68\n", encoding="utf-8")
+
+    cwd_root = tmp_path / "app_control"
+    (cwd_root / "bin").mkdir(parents=True)
+    cwd_bin = cwd_root / "bin" / "strata"
+    cwd_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(cwd_bin, 0o755)
+    (cwd_root / "VERSION").write_text("0.1.75.0\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "strata-qwen4-35b-a3b-compact.json"
+    cfg_path.write_text(json.dumps({"cwd": str(cwd_root)}), encoding="utf-8")
+
+    adapter = get_adapter("strata")
+    settings = AppSettings(engine_paths={"strata": str(old_bin)})
+    cfg = LaunchConfig(engine="strata", model_path=str(cfg_path), port=8080)
+
+    # Configured 0.1.68 is older than cwd control 0.1.75.0 -> pick cwd_bin
+    spec_newer = adapter.build_launch_spec(cfg, settings, tmp_path)
+    assert spec_newer.argv[0] == str(cwd_bin)
+
+    # Configured 0.1.85 is newer than cwd control 0.1.75.0 -> keep configured binary
+    (old_root / "VERSION").write_text("0.1.85\n", encoding="utf-8")
+    spec_cfg = adapter.build_launch_spec(cfg, settings, tmp_path)
+    assert spec_cfg.argv[0] == str(old_bin)

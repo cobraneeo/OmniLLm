@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -19,6 +20,7 @@ SKIP_DIRS = {".cache", ".git", ".venv", "node_modules", "__pycache__", ".idea", 
 SHARD_RE = re.compile(r"^(.*?)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 QUANT_RE = re.compile(
     r"(UD-IQ\d+_[A-Z0-9_]+|UD-Q\d+_[A-Z0-9_]+|IQ\d+_[A-Z0-9_]+|Q\d+_[A-Z0-9_]+|"
+    r"TQ\d+_\d+|SQ-\d+|"
     r"NVFP4(?:-[A-Z0-9_]+)?|MXFP4|MXFP8|FP8|BF16|F16|FP16|AWQ|GPTQ|EXL3)",
     re.IGNORECASE,
 )
@@ -251,10 +253,158 @@ def _scan_ollama_models() -> list[LocalModel]:
         return []
 
 
-def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> list[LocalModel]:
+def _scan_strata_models(settings: AppSettings) -> tuple[list[LocalModel], set[str]]:
+    """Discover installed Strata models via `strata models list --output json`."""
+    raw_exe = settings.engine_paths.get("strata", "").strip()
+    if not raw_exe:
+        return [], set()
+    exe_path = Path(raw_exe)
+    if not exe_path.is_file():
+        return [], set()
+
+    from backend.engines.strata import _resolve_strata_prefix, _validate_cmd_safe_argv
+
+    prefix, uses_cmd = _resolve_strata_prefix(exe_path)
+    argv = [*prefix, "models", "list", "--output", "json"]
+    if uses_cmd:
+        try:
+            _validate_cmd_safe_argv(argv)
+        except ValueError:
+            return [], set()
+
+    try:
+        res = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return [], set()
+        data = json.loads(res.stdout)
+        if not isinstance(data, dict):
+            return [], set()
+    except Exception:
+        return [], set()
+
+    models: list[LocalModel] = []
+    covered_native_paths: set[str] = set()
+    seen_cfgs: set[str] = set()
+
+    for item in data.get("models") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("component_status") != "present":
+            continue
+        source_config = str(item.get("source_config") or "").strip()
+        if not source_config:
+            continue
+        cfg_path = Path(source_config)
+        if not cfg_path.exists() or not cfg_path.is_file():
+            continue
+        cfg_key = _canonical_path_key(cfg_path)
+        if cfg_key in seen_cfgs:
+            continue
+        seen_cfgs.add(cfg_key)
+
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                cfg = {}
+        except Exception:
+            cfg = {}
+
+        name = str(item.get("name") or cfg.get("model_name") or item.get("id") or cfg_path.stem)
+
+        mmproj_path = ""
+        vision_cfg = cfg.get("vision")
+        if isinstance(vision_cfg, dict):
+            cand_mmproj = str(vision_cfg.get("mmproj") or "").strip()
+            if cand_mmproj and Path(cand_mmproj).is_file():
+                mmproj_path = cand_mmproj
+
+        total_size = 0
+        seen_size_keys: set[str] = set()
+        native_path: Optional[Path] = None
+
+        def _add_file_size(p: Path) -> None:
+            nonlocal total_size
+            try:
+                if not p.is_file() or is_cloud_offloaded(p):
+                    return
+                key = _canonical_path_key(p)
+                if key in seen_size_keys:
+                    return
+                seen_size_keys.add(key)
+                total_size += p.stat().st_size
+            except OSError:
+                pass
+
+        args = cfg.get("args")
+        if isinstance(args, list):
+            idx = 0
+            while idx < len(args) - 1:
+                flag = str(args[idx])
+                val = str(args[idx + 1]).strip()
+                if flag in ("--native", "--ple-gguf", "--draft-model") and val:
+                    p = Path(val)
+                    if flag == "--native":
+                        native_path = p
+                        covered_native_paths.add(_canonical_path_key(p))
+                    _add_file_size(p)
+                    idx += 2
+                    continue
+                if flag == "--pack" and val:
+                    pack_dir = Path(val)
+                    if pack_dir.is_dir():
+                        try:
+                            for f in pack_dir.rglob("*"):
+                                if f.is_file():
+                                    _add_file_size(f)
+                        except OSError:
+                            pass
+                    idx += 2
+                    continue
+                idx += 1
+
+        quant = extract_quantization(name)
+        if not quant and native_path is not None:
+            quant = extract_quantization(native_path.name)
+
+        models.append(
+            LocalModel(
+                id=_make_id(f"strata:{cfg_key}"),
+                name=name,
+                path=str(cfg_path),
+                folder="Strata",
+                size_bytes=total_size,
+                format="strata",
+                quantization=quant,
+                shard_count=1,
+                mmproj_path=mmproj_path,
+                compatible_engines=["strata"],
+            )
+        )
+
+    return models, covered_native_paths
+
+
+def scan_local_models(
+    settings: AppSettings,
+    include_ollama: bool = True,
+    include_strata: bool = True,
+) -> list[LocalModel]:
     """Scan all enabled folders recursively for compatible LLM models."""
     results: list[LocalModel] = []
     seen_paths: set[str] = set()
+
+    strata_models: list[LocalModel] = []
+    strata_native_keys: set[str] = set()
+    if include_strata:
+        strata_models, strata_native_keys = _scan_strata_models(settings)
 
     for folder in settings.model_folders:
         if not folder.enabled:
@@ -336,6 +486,8 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
         # Emit standalone files
         for fmt, fpath, fsize in standalone_files:
             key = _canonical_path_key(fpath)
+            if fmt == "strata" and key in strata_native_keys:
+                continue
             if key in seen_paths:
                 continue
             seen_paths.add(key)
@@ -394,6 +546,9 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
                     compatible_engines=compatible_engines_for("gguf"),
                 )
             )
+
+    if strata_models:
+        results.extend(strata_models)
 
     if include_ollama:
         results.extend(_scan_ollama_models())

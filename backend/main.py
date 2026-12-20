@@ -135,8 +135,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
         store.add_folder(folder_path)
 
     hf_svc = HFService(on_download_complete=on_dl_complete)
-    installer = EngineInstallerService(store=store)
     model_probe = ModelProbeService(cache_path=store.data_dir / "probe_cache.json")
+    installer = EngineInstallerService(store=store, on_complete=model_probe.invalidate)
 
     def agent_endpoint_provider() -> EndpointInfo:
         st = proc_mgr.get_state()
@@ -419,6 +419,30 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     @app.get("/api/engines/install/jobs")
     async def list_engine_install_jobs() -> list[dict[str, Any]]:
         return [j.model_dump(mode="json") for j in installer.list_jobs()]
+
+    @app.get("/api/engines/updates")
+    async def get_engine_updates() -> list[dict[str, Any]]:
+        updates = await asyncio.to_thread(installer.get_cached_updates)
+        return [u.model_dump(mode="json") for u in updates]
+
+    @app.post("/api/engines/updates/check")
+    async def check_engine_updates(engine: Optional[EngineId] = Query(default=None)) -> list[dict[str, Any]]:
+        updates = await asyncio.to_thread(installer.check_updates, engine)
+        return [u.model_dump(mode="json") for u in updates]
+
+    @app.post("/api/engines/update/{engine_id}")
+    async def start_engine_update(engine_id: EngineId) -> dict[str, Any]:
+        st = proc_mgr.get_state()
+        if st.engine == engine_id and st.status in ("starting", "loading", "running"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Detén el servidor activo de {engine_id} antes de actualizarlo.",
+            )
+        try:
+            job = await asyncio.to_thread(installer.start_update, engine_id)
+            return job.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/engines/strata/presets")
     async def strata_presets() -> list[dict[str, Any]]:

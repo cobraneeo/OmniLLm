@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import threading
 import time
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -21,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from backend.config_store import ConfigStore, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines.vllm import windows_to_wsl_path
-from backend.models import EngineId
+from backend.models import AppSettings, EngineId, EngineStatus
 
 # Pinned release tags and verified SHA-256 checksums (never `latest` or `| sh`)
 PINNED_STRATA_VERSION = "v0.2.30"
@@ -117,9 +120,244 @@ class EngineInstallCatalogItem(BaseModel):
     sha256: str = ""
 
 
+ENGINE_ORDER: tuple[EngineId, ...] = ("basalt", "strata", "llamacpp", "vllm", "ollama")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_SEMVER_RE = re.compile(r"\bv?(\d+(?:\.\d+)+)\b")
+_BUILD_NUM_RE = re.compile(r"(?:\bbuild\s+|\bb)(\d{3,})\b", re.IGNORECASE)
+_BUILD_TAG_RE = re.compile(r"^b(\d+)$", re.IGNORECASE)
+
+
+def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
+    """Parse the first JSON object found in CLI output that may contain warnings."""
+    if not raw:
+        return None
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(raw[start : end + 1])
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _extract_semver_tuple(raw: str) -> Optional[tuple[int, ...]]:
+    m = _SEMVER_RE.search(raw or "")
+    if not m:
+        return None
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
+def _extract_build_number(raw: str) -> Optional[int]:
+    m = _BUILD_NUM_RE.search(raw or "")
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def is_newer_engine_version(current: str, latest: str) -> bool:
+    """Return True when *latest* represents a strictly newer version than *current*."""
+    cur = (current or "").strip()
+    lat = (latest or "").strip()
+    if not cur or not lat:
+        return False
+
+    if _BUILD_TAG_RE.match(lat):
+        cur_build = _extract_build_number(cur)
+        lat_build = _extract_build_number(lat)
+        if cur_build is not None and lat_build is not None:
+            return lat_build > cur_build
+
+    cur_sem = _extract_semver_tuple(cur)
+    lat_sem = _extract_semver_tuple(lat)
+    if cur_sem is not None and lat_sem is not None:
+        max_len = max(len(cur_sem), len(lat_sem))
+        cur_padded = cur_sem + (0,) * (max_len - len(cur_sem))
+        lat_padded = lat_sem + (0,) * (max_len - len(lat_sem))
+        return lat_padded > cur_padded
+
+    return lat.lstrip("v").lower() != cur.lstrip("v").lower()
+
+
+def _fetch_github_latest_release(repo: str, timeout: float = 12.0) -> dict[str, Any]:
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "OmniLLm-Updater"}
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        resp = client.get(url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+
+def _fetch_github_release_by_tag(repo: str, tag: str, timeout: float = 15.0) -> dict[str, Any]:
+    url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "OmniLLm-Updater"}
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        resp = client.get(url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+
+def _fetch_pypi_latest_version(pkg: str, timeout: float = 12.0) -> str:
+    url = f"https://pypi.org/pypi/{pkg}/json"
+    headers = {"Accept": "application/json", "User-Agent": "OmniLLm-Updater"}
+    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+        resp = client.get(url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict) and isinstance(data.get("info"), dict):
+            return str(data["info"].get("version") or "").strip()
+        return ""
+
+
+def _resolve_release_asset_sha256(
+    rel: dict[str, Any],
+    asset: dict[str, Any],
+    pinned_hashes: dict[str, str],
+) -> str:
+    """Resolve a verified SHA-256 digest for a GitHub release asset, or '' if unavailable."""
+    asset_name = str(asset.get("name") or "")
+    if asset_name in pinned_hashes and _HEX64_RE.match(pinned_hashes[asset_name]):
+        return pinned_hashes[asset_name].lower()
+
+    digest = str(asset.get("digest") or "").strip()
+    if digest.lower().startswith("sha256:"):
+        digest = digest[len("sha256:") :].strip()
+    if _HEX64_RE.match(digest):
+        return digest.lower()
+
+    assets = rel.get("assets") or []
+    candidate_checksum_names = {
+        "sha256sums",
+        "sha256sums.txt",
+        "sha256sum.txt",
+        "checksums.txt",
+        f"{asset_name}.sha256".lower(),
+    }
+    for cand in assets:
+        if not isinstance(cand, dict):
+            continue
+        cname = str(cand.get("name") or "")
+        if cname.lower() not in candidate_checksum_names:
+            continue
+        dl_url = str(cand.get("browser_download_url") or "").strip()
+        if not dl_url:
+            continue
+        try:
+            with httpx.Client(follow_redirects=True, timeout=15.0) as client:
+                r = client.get(dl_url, headers={"User-Agent": "OmniLLm-Updater"})
+                r.raise_for_status()
+                text = r.text
+        except Exception:
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        # Single-file `<name>.sha256` may contain only the hash.
+        if cname.lower() == f"{asset_name}.sha256".lower() and lines:
+            first_tok = lines[0].split()[0].strip()
+            if _HEX64_RE.match(first_tok):
+                return first_tok.lower()
+        for ln in lines:
+            parts = ln.split()
+            if len(parts) >= 2:
+                h_cand = parts[0].strip()
+                f_cand = parts[-1].lstrip("*./").strip()
+                if _HEX64_RE.match(h_cand) and (f_cand == asset_name or Path(f_cand).name == asset_name):
+                    return h_cand.lower()
+    return ""
+
+
+def _brew_info_formulae(formulae: list[str], *, run_brew_update: bool = False) -> dict[str, dict[str, Any]]:
+    """Query Homebrew formula versions without auto-update noise."""
+    if not formulae or shutil.which("brew") is None:
+        return {}
+    if run_brew_update:
+        try:
+            subprocess.run(
+                ["brew", "update"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15.0,
+                env={**os.environ, "HOMEBREW_NO_ENV_HINTS": "1"},
+            )
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(
+            ["brew", "info", "--json=v2", *formulae],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"},
+        )
+        data = _extract_json_object(res.stdout or "")
+        if not data:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for f in data.get("formulae") or []:
+            if isinstance(f, dict) and f.get("name"):
+                out[str(f["name"])] = f
+        return out
+    except Exception:
+        return {}
+
+
+def _score_release_asset(
+    asset: dict[str, Any],
+    plat: str,
+    is_arm: bool,
+    prefer_cuda: bool,
+    allowed_names: Optional[set[str]] = None,
+) -> int:
+    raw_name = str(asset.get("name") or "")
+    if allowed_names is not None and raw_name not in allowed_names:
+        return -1000
+    name = raw_name.lower()
+    if not (name.endswith(".zip") or name.endswith(".tar.gz") or name.endswith(".tgz")):
+        return -1000
+    if plat == "windows":
+        if "win" not in name and "windows" not in name:
+            return -500
+        if "arm64" in name and not is_arm:
+            return -400
+        if is_arm and "arm64" not in name:
+            return -300
+        score = 50
+        if prefer_cuda and ("cudart" in name or "cuda" in name or "cu12" in name or "cu13" in name):
+            score += 5 if "cudart" in name else 40
+        elif "vulkan" in name:
+            score += 20
+        elif "cpu" in name or "x64" in name:
+            score += 10
+        if "llama" in name and "bin" in name:
+            score += 30
+        return score
+    else:
+        if "linux" not in name and "ubuntu" not in name:
+            return -500
+        if is_arm and ("arm64" not in name and "aarch64" not in name):
+            return -300
+        if not is_arm and ("arm64" in name or "aarch64" in name):
+            return -300
+        score = 50
+        if prefer_cuda and "cuda" in name:
+            score += 35
+        elif "vulkan" in name:
+            score += 20
+        if "x64" in name or "x86_64" in name:
+            score += 10
+        return score
+
+
 class EngineInstallJob(BaseModel):
     id: str
     engine: EngineId
+    action: str = "install"  # install | update
     status: str = "running"  # running | completed | failed
     command_preview: str = ""
     logs: list[str] = Field(default_factory=list)
@@ -127,6 +365,22 @@ class EngineInstallJob(BaseModel):
     error: str = ""
     started_at: float = 0.0
     finished_at: Optional[float] = None
+
+
+class EngineUpdateStatus(BaseModel):
+    engine: EngineId
+    name: str
+    installed: bool = False
+    current_version: str = ""
+    latest_version: str = ""
+    update_available: bool = False
+    can_update: bool = False
+    method: str = ""
+    command_preview: str = ""
+    release_url: str = ""
+    checked_at: float = 0.0
+    error: str = ""
+    notes: str = ""
 
 
 def _has_nvidia_gpu() -> bool:
@@ -299,7 +553,291 @@ class EngineInstallerService:
         self._store = store
         self._on_complete = on_complete
         self._jobs: dict[str, EngineInstallJob] = {}
+        self._update_cache: dict[EngineId, EngineUpdateStatus] = {}
         self._lock = threading.Lock()
+
+    def get_cached_updates(self) -> list[EngineUpdateStatus]:
+        from backend.engines import ADAPTERS
+
+        settings = self._store.get_settings()
+        results: list[EngineUpdateStatus] = []
+        with self._lock:
+            cached_copy = {k: v.model_copy(deep=True) for k, v in self._update_cache.items()}
+
+        for eid in ENGINE_ORDER:
+            if eid in cached_copy:
+                results.append(cached_copy[eid])
+            else:
+                adapter = ADAPTERS[eid]
+                eng_status = adapter.detect(settings)
+                results.append(
+                    EngineUpdateStatus(
+                        engine=eid,
+                        name=adapter.capability.name,
+                        installed=eng_status.installed,
+                        current_version=eng_status.version,
+                        checked_at=0.0,
+                    )
+                )
+        return results
+
+    def check_updates(self, engine_id: Optional[EngineId] = None) -> list[EngineUpdateStatus]:
+        from backend.engines import ADAPTERS
+
+        plat = platform_key()
+        settings = self._store.get_settings()
+        target_ids: list[EngineId] = [engine_id] if engine_id is not None else list(ENGINE_ORDER)
+        statuses: dict[EngineId, EngineStatus] = {eid: ADAPTERS[eid].detect(settings) for eid in target_ids}
+
+        brew_map: dict[str, dict[str, Any]] = {}
+        if plat == "darwin":
+            formulae: list[str] = []
+            if "llamacpp" in target_ids:
+                formulae.append("llama.cpp")
+            if "ollama" in target_ids:
+                formulae.append("ollama")
+            if formulae:
+                brew_map = _brew_info_formulae(formulae, run_brew_update=True)
+
+        checked: dict[EngineId, EngineUpdateStatus] = {}
+        if len(target_ids) == 1:
+            eid = target_ids[0]
+            checked[eid] = self._check_single_engine_update(statuses[eid], settings, plat, brew_map)
+        else:
+            with ThreadPoolExecutor(max_workers=len(target_ids)) as pool:
+                futures = {
+                    pool.submit(self._check_single_engine_update, statuses[eid], settings, plat, brew_map): eid
+                    for eid in target_ids
+                }
+                for fut, eid in futures.items():
+                    checked[eid] = fut.result()
+
+        with self._lock:
+            for eid, upd in checked.items():
+                self._update_cache[eid] = upd.model_copy(deep=True)
+            ordered = [self._update_cache[eid].model_copy(deep=True) for eid in target_ids if eid in self._update_cache]
+        return ordered
+
+    def _check_single_engine_update(
+        self,
+        status: EngineStatus,
+        settings: AppSettings,
+        plat: str,
+        brew_map: dict[str, dict[str, Any]],
+    ) -> EngineUpdateStatus:
+        now = time.time()
+        base = EngineUpdateStatus(
+            engine=status.id,
+            name=status.name,
+            installed=status.installed,
+            current_version=status.version,
+            checked_at=now,
+        )
+        try:
+            if status.id == "strata":
+                base.release_url = "https://github.com/Niko1221/Strata/releases"
+                if status.installed:
+                    from backend.engines.strata import _resolve_strata_prefix, _validate_cmd_safe_argv
+
+                    prefix, uses_cmd = _resolve_strata_prefix(Path(status.binary_path))
+                    argv = [*prefix, "update", "--check", "--output", "json"]
+                    if uses_cmd:
+                        _validate_cmd_safe_argv(argv)
+                    res = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=20.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    data = _extract_json_object(res.stdout or "")
+                    if res.returncode != 0 or not data:
+                        err_txt = (res.stderr or res.stdout or f"código {res.returncode}").strip()[-300:]
+                        raise RuntimeError(f"strata update --check falló: {err_txt}")
+
+                    engine_info = data.get("engine") or {}
+                    control_info = data.get("control") or {}
+                    eng_cur = str((engine_info.get("installed") or {}).get("version") or "")
+                    eng_off = str((engine_info.get("offered") or {}).get("version") or "")
+                    ctrl_cur = str(control_info.get("installed") or "")
+                    ctrl_off = str(control_info.get("offered") or "")
+                    eng_avail = engine_info.get("status") == "available"
+                    ctrl_avail = control_info.get("status") == "available"
+
+                    base.current_version = eng_cur or ctrl_cur or status.version
+                    base.latest_version = (
+                        (eng_off if eng_avail else "")
+                        or (ctrl_off if ctrl_avail else "")
+                        or eng_off
+                        or ctrl_off
+                    )
+                    base.update_available = bool(eng_avail or ctrl_avail)
+                    base.can_update = True
+                    base.method = "strata_update"
+                    base.command_preview = "strata update --yes"
+                    notes_parts: list[str] = []
+                    if eng_avail and eng_cur and eng_off:
+                        notes_parts.append(f"Motor {eng_cur} → {eng_off}")
+                    if ctrl_avail and ctrl_cur and ctrl_off:
+                        notes_parts.append(f"CLI {ctrl_cur} → {ctrl_off}")
+                    base.notes = " · ".join(notes_parts)
+                else:
+                    rel = _fetch_github_latest_release("Niko1221/Strata")
+                    base.latest_version = str(rel.get("tag_name") or "").strip()
+                    base.release_url = str(rel.get("html_url") or base.release_url)
+                    base.can_update = False
+                return base
+
+            if status.id == "llamacpp":
+                base.release_url = "https://github.com/ggml-org/llama.cpp/releases"
+                formula = brew_map.get("llama.cpp") if plat == "darwin" else None
+                installed_list = (formula.get("installed") or []) if isinstance(formula, dict) else []
+                if formula and installed_list:
+                    cur_ver = str((installed_list[-1] or {}).get("version") or status.version).strip()
+                    latest_ver = str((formula.get("versions") or {}).get("stable") or "").strip()
+                    base.current_version = cur_ver
+                    base.latest_version = latest_ver
+                    base.update_available = bool(status.installed and is_newer_engine_version(cur_ver, latest_ver))
+                    base.can_update = bool(status.installed)
+                    base.method = "brew_upgrade"
+                    base.command_preview = "brew upgrade llama.cpp"
+                else:
+                    rel = _fetch_github_latest_release("ggml-org/llama.cpp")
+                    latest_ver = str(rel.get("tag_name") or "").strip()
+                    base.latest_version = latest_ver
+                    base.release_url = str(rel.get("html_url") or base.release_url)
+                    base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+                    if status.installed and plat in ("windows", "linux"):
+                        base.can_update = True
+                        base.method = "github_release"
+                        base.command_preview = (
+                            f"Descargar ggml-org/llama.cpp {latest_ver}, verificar SHA-256 y extraer en data/engines/llamacpp"
+                        )
+                    else:
+                        base.can_update = False
+                        base.method = "manual"
+                return base
+
+            if status.id == "ollama":
+                base.release_url = "https://github.com/ollama/ollama/releases"
+                formula = brew_map.get("ollama") if plat == "darwin" else None
+                installed_list = (formula.get("installed") or []) if isinstance(formula, dict) else []
+                if formula and installed_list:
+                    cur_ver = str((installed_list[-1] or {}).get("version") or status.version).strip()
+                    latest_ver = str((formula.get("versions") or {}).get("stable") or "").strip()
+                    base.current_version = cur_ver
+                    base.latest_version = latest_ver
+                    base.update_available = bool(status.installed and is_newer_engine_version(cur_ver, latest_ver))
+                    base.can_update = bool(status.installed)
+                    base.method = "brew_upgrade"
+                    base.command_preview = "brew upgrade ollama"
+                else:
+                    rel = _fetch_github_latest_release("ollama/ollama")
+                    latest_ver = str(rel.get("tag_name") or "").strip()
+                    base.latest_version = latest_ver
+                    base.release_url = str(rel.get("html_url") or base.release_url)
+                    base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+                    if plat == "windows":
+                        base.can_update = bool(status.installed and shutil.which("winget") is not None)
+                        base.method = "winget_upgrade"
+                        base.command_preview = (
+                            "winget upgrade --id Ollama.Ollama --accept-package-agreements --accept-source-agreements"
+                        )
+                    else:
+                        base.can_update = False
+                        base.method = "manual"
+                        base.notes = "Actualiza desde la app oficial de Ollama o descarga la nueva release desde GitHub."
+                return base
+
+            if status.id == "basalt":
+                base.release_url = "https://github.com/jesdga95/basalt/releases"
+                rel = _fetch_github_latest_release("jesdga95/basalt")
+                latest_ver = str(rel.get("tag_name") or "").strip()
+                base.latest_version = latest_ver
+                base.release_url = str(rel.get("html_url") or base.release_url)
+                base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+                if plat == "darwin":
+                    base.can_update = False
+                    base.method = "unsupported"
+                    base.notes = "No disponible en macOS (solo NVIDIA CUDA Windows/Linux)."
+                else:
+                    base.can_update = bool(status.installed)
+                    base.method = "github_release"
+                    base.command_preview = (
+                        f"Descargar jesdga95/basalt {latest_ver}, verificar SHA-256 y extraer en data/engines/basalt"
+                    )
+                return base
+
+            if status.id == "vllm":
+                base.release_url = "https://pypi.org/project/vllm/"
+                latest_ver = _fetch_pypi_latest_version("vllm")
+                base.latest_version = latest_ver
+                base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+                if plat == "darwin":
+                    base.can_update = False
+                    base.method = "unsupported"
+                    base.notes = "vLLM no tiene soporte GPU oficial en macOS."
+                elif plat == "linux":
+                    pip_candidates = [self._store.data_dir / "engines" / "vllm-venv" / "bin" / "pip"]
+                    if status.binary_path:
+                        pip_candidates.append(Path(status.binary_path).parent / "pip")
+                    pip_bin = next((p for p in pip_candidates if p.is_file()), None)
+                    if status.installed and pip_bin is not None:
+                        base.can_update = True
+                        base.method = "pip_upgrade"
+                        base.command_preview = f"{pip_bin} install --upgrade vllm"
+                    else:
+                        base.can_update = False
+                        base.method = "manual"
+                elif plat == "windows":
+                    if status.installed and status.wsl_enabled:
+                        base.can_update = True
+                        base.method = "wsl_pip_upgrade"
+                        base.command_preview = 'wsl --exec "$HOME/.omnillm-vllm/bin/pip" install --upgrade vllm'
+                    else:
+                        base.can_update = False
+                        base.method = "manual"
+                return base
+        except Exception as exc:
+            base.error = str(exc)[:300]
+        return base
+
+    def start_update(self, engine_id: EngineId) -> EngineInstallJob:
+        plat = platform_key()
+        with self._lock:
+            cached = self._update_cache.get(engine_id)
+            upd = cached.model_copy(deep=True) if cached is not None else None
+        if upd is None:
+            upd = self.check_updates(engine_id)[0]
+
+        if not upd.installed:
+            raise ValueError(f"{upd.name} no está instalado. Instálalo primero.")
+        if not upd.can_update:
+            detail = upd.notes or f"Actualización automática no disponible para {upd.name} en {plat}."
+            raise ValueError(detail)
+
+        with self._lock:
+            for existing in self._jobs.values():
+                if existing.engine == engine_id and existing.status == "running":
+                    return existing.model_copy(deep=True)
+
+            target_ver = upd.latest_version or "nueva versión"
+            job = EngineInstallJob(
+                id=uuid.uuid4().hex[:10],
+                engine=engine_id,
+                action="update",
+                status="running",
+                command_preview=upd.command_preview,
+                logs=[f"[updater] Iniciando actualización de {upd.name} ({upd.current_version or '?'} → {target_ver})..."],
+                started_at=time.time(),
+            )
+            self._jobs[job.id] = job
+
+        t = threading.Thread(target=self._run_update_job, args=(job.id, upd, plat), daemon=True)
+        t.start()
+        return job.model_copy(deep=True)
 
     def list_jobs(self) -> list[EngineInstallJob]:
         with self._lock:
@@ -427,49 +965,17 @@ class EngineInstallerService:
 
         arch = platform.machine().lower()
         is_arm = arch in ("arm64", "aarch64")
-
-        def score_asset(asset: dict[str, Any]) -> int:
-            raw_name = str(asset.get("name") or "")
-            if raw_name not in expected_hashes:
-                return -1000
-            name = raw_name.lower()
-            if not (name.endswith(".zip") or name.endswith(".tar.gz") or name.endswith(".tgz")):
-                return -1000
-            if plat == "windows":
-                if "win" not in name and "windows" not in name:
-                    return -500
-                if "arm64" in name and not is_arm:
-                    return -400
-                if is_arm and "arm64" not in name:
-                    return -300
-                score = 50
-                if prefer_cuda and ("cudart" in name or "cuda" in name or "cu12" in name or "cu13" in name):
-                    score += 5 if "cudart" in name else 40
-                elif "vulkan" in name:
-                    score += 20
-                elif "cpu" in name or "x64" in name:
-                    score += 10
-                if "llama" in name and "bin" in name:
-                    score += 30
-                return score
-            else:
-                if "linux" not in name and "ubuntu" not in name:
-                    return -500
-                if is_arm and ("arm64" not in name and "aarch64" not in name):
-                    return -300
-                if not is_arm and ("arm64" in name or "aarch64" in name):
-                    return -300
-                score = 50
-                if prefer_cuda and "cuda" in name:
-                    score += 35
-                elif "vulkan" in name:
-                    score += 20
-                if "x64" in name or "x86_64" in name:
-                    score += 10
-                return score
-
-        ranked = sorted(assets, key=score_asset, reverse=True)
-        chosen = ranked[0] if ranked and score_asset(ranked[0]) > 0 else None
+        allowed = set(expected_hashes.keys())
+        ranked = sorted(
+            assets,
+            key=lambda a: _score_release_asset(a, plat, is_arm, prefer_cuda, allowed_names=allowed),
+            reverse=True,
+        )
+        chosen = (
+            ranked[0]
+            if ranked and _score_release_asset(ranked[0], plat, is_arm, prefer_cuda, allowed_names=allowed) > 0
+            else None
+        )
         if chosen is None:
             raise RuntimeError(
                 f"No se encontró un paquete precompilado verificado para {plat}/{arch} en {repo} ({tag})."
@@ -686,6 +1192,184 @@ class EngineInstallerService:
         except Exception as exc:
             err = str(exc)
             self._append_log(job_id, f"[installer] ERROR: {err}")
+            with self._lock:
+                job = self._jobs[job_id]
+                job.status = "failed"
+                job.error = err
+                job.finished_at = time.time()
+
+    def _run_update_job(self, job_id: str, status: EngineUpdateStatus, plat: str) -> None:
+        from backend.engines import ADAPTERS
+
+        engines_root = self._store.data_dir / "engines"
+        engines_root.mkdir(parents=True, exist_ok=True)
+        found_bin = ""
+
+        try:
+            settings = self._store.get_settings()
+            eng_status = ADAPTERS[status.engine].detect(settings)
+
+            if status.method == "strata_update":
+                from backend.engines.strata import _resolve_strata_prefix, _validate_cmd_safe_argv
+
+                raw_exe = (eng_status.binary_path or settings.engine_paths.get("strata", "")).strip()
+                if not raw_exe:
+                    raise RuntimeError("No se encontró el binario de Strata.")
+                prefix, uses_cmd = _resolve_strata_prefix(Path(raw_exe))
+                argv = [*prefix, "update", "--yes"]
+                if uses_cmd:
+                    _validate_cmd_safe_argv(argv)
+                rc = self._run_subprocess(job_id, argv)
+                if rc != 0:
+                    raise RuntimeError(f"strata update --yes falló con código {rc}")
+
+            elif status.method == "brew_upgrade":
+                formula = "llama.cpp" if status.engine == "llamacpp" else "ollama"
+                rc = self._run_subprocess(job_id, ["brew", "upgrade", formula])
+                if rc != 0:
+                    raise RuntimeError(f"brew upgrade {formula} falló con código {rc}")
+
+            elif status.method == "winget_upgrade":
+                rc = self._run_subprocess(
+                    job_id,
+                    [
+                        "winget",
+                        "upgrade",
+                        "--id",
+                        "Ollama.Ollama",
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                        "--silent",
+                    ],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"winget upgrade Ollama.Ollama falló con código {rc}")
+
+            elif status.method == "github_release":
+                if status.engine == "llamacpp":
+                    repo = "ggml-org/llama.cpp"
+                    pinned_hashes = PINNED_LLAMACPP_SHA256
+                    bins = ("llama-server.exe",) if plat == "windows" else ("llama-server",)
+                    prefer_cuda = _has_nvidia_gpu()
+                elif status.engine == "basalt":
+                    repo = "jesdga95/basalt"
+                    pinned_hashes = PINNED_BASALT_SHA256
+                    bins = ("basalt.exe",) if plat == "windows" else ("basalt",)
+                    prefer_cuda = True
+                else:
+                    raise RuntimeError(f"Actualización por GitHub Release no soportada para {status.engine}.")
+
+                rel = (
+                    _fetch_github_release_by_tag(repo, status.latest_version)
+                    if status.latest_version
+                    else _fetch_github_latest_release(repo)
+                )
+                assets = rel.get("assets") or []
+                arch = platform.machine().lower()
+                is_arm = arch in ("arm64", "aarch64")
+                ranked = sorted(
+                    assets,
+                    key=lambda a: _score_release_asset(a, plat, is_arm, prefer_cuda),
+                    reverse=True,
+                )
+                chosen = (
+                    ranked[0]
+                    if ranked and _score_release_asset(ranked[0], plat, is_arm, prefer_cuda) > 0
+                    else None
+                )
+                if chosen is None:
+                    raise RuntimeError(
+                        f"No se encontró un paquete compatible para {plat}/{arch} en {repo} ({status.latest_version})."
+                    )
+                asset_name = str(chosen["name"])
+                expected_sha = _resolve_release_asset_sha256(rel, chosen, pinned_hashes)
+                if not expected_sha:
+                    raise RuntimeError(
+                        f"No se encontró SHA-256 verificado para {asset_name} en {repo}. "
+                        "Actualización cancelada por seguridad."
+                    )
+                engine_dir = engines_root / status.engine
+                engine_dir.mkdir(parents=True, exist_ok=True)
+                archive_path = engine_dir / asset_name
+                self._download_verified_file(job_id, str(chosen["browser_download_url"]), archive_path, expected_sha)
+                self._append_log(job_id, f"[updater] Extrayendo {asset_name} en {engine_dir}...")
+                if asset_name.lower().endswith(".zip"):
+                    with zipfile.ZipFile(archive_path, "r") as zf:
+                        zf.extractall(engine_dir)
+                else:
+                    with tarfile.open(archive_path, "r:gz") as tf:
+                        tf.extractall(engine_dir, filter="data")
+                try:
+                    archive_path.unlink()
+                except OSError:
+                    pass
+                for target_name in bins:
+                    for candidate in engine_dir.rglob(target_name):
+                        if candidate.is_file():
+                            if os.name != "nt":
+                                try:
+                                    candidate.chmod(candidate.stat().st_mode | 0o755)
+                                except OSError:
+                                    pass
+                            found_bin = str(candidate)
+                            break
+                    if found_bin:
+                        break
+                if not found_bin:
+                    raise RuntimeError(f"Archivo extraído en {engine_dir}, pero no se encontró {bins[0]}.")
+
+            elif status.method == "pip_upgrade":
+                pip_candidates = [engines_root / "vllm-venv" / "bin" / "pip"]
+                if eng_status.binary_path:
+                    pip_candidates.append(Path(eng_status.binary_path).parent / "pip")
+                pip_bin = next((p for p in pip_candidates if p.is_file()), None)
+                if pip_bin is None:
+                    raise RuntimeError("No se encontró pip en el entorno virtual de vLLM.")
+                rc = self._run_subprocess(job_id, [str(pip_bin), "install", "--upgrade", "vllm"])
+                if rc != 0:
+                    raise RuntimeError(f"pip install --upgrade vllm falló con código {rc}")
+
+            elif status.method == "wsl_pip_upgrade":
+                rc = self._run_subprocess(
+                    job_id,
+                    ["wsl", "--exec", "sh", "-c", '"$HOME/.omnillm-vllm/bin/pip" install --upgrade vllm'],
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Actualización de vLLM en WSL2 falló con código {rc}")
+                found_bin = "wsl:$HOME/.omnillm-vllm/bin/vllm"
+
+            else:
+                raise RuntimeError(f"Método de actualización desconocido: {status.method}")
+
+            detected = detect_default_engine_paths(data_dir=self._store.data_dir)
+            resolved = found_bin or eng_status.binary_path or detected.get(status.engine, "")
+            if resolved and not resolved.startswith("wsl:"):
+                cur_settings = self._store.get_settings()
+                cur_settings.engine_paths[status.engine] = resolved
+                self._store.save_settings(cur_settings)
+
+            self._append_log(
+                job_id,
+                f"[updater] Actualización completada. Binario: {resolved or 'detectado en PATH'}",
+            )
+            with self._lock:
+                job = self._jobs[job_id]
+                job.status = "completed"
+                job.binary_path = resolved
+                job.finished_at = time.time()
+
+            if self._on_complete is not None:
+                try:
+                    self._on_complete()
+                except Exception:
+                    pass
+            try:
+                self.check_updates(status.engine)
+            except Exception:
+                pass
+        except Exception as exc:
+            err = str(exc)
+            self._append_log(job_id, f"[updater] ERROR: {err}")
             with self._lock:
                 job = self._jobs[job_id]
                 job.status = "failed"

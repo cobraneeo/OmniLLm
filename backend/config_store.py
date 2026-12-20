@@ -133,6 +133,7 @@ def detect_default_engine_paths(data_dir: Optional[Path] = None) -> dict[str, st
             user_home / ".local" / "share" / "strata" / "terminal" / "current" / "bin" / "strata",
             Path("/opt/homebrew/bin/strata"),
             Path("/usr/local/bin/strata"),
+            Path("/Applications/Strata.app/Contents/Resources/control/bin/strata"),
             Path("/Applications/Strata.app/Contents/MacOS/strata"),
         ]
         llamacpp_candidates = [
