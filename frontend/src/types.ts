@@ -340,6 +340,8 @@ export interface GatewayStatus {
   config: GatewayConfig
   running: boolean
   url: string
+  tls?: boolean
+  tls_fingerprint?: string
   error: string
   local_engine: { running: boolean; model: string }
   backends: number

@@ -179,7 +179,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
             confidential_project=ck_project_flags.is_confidential,
-        )
+        ),
+        tls_dir=store.data_dir / "gateway_tls",
     )
 
     def local_llm_url_provider() -> Optional[str]:
@@ -911,7 +912,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             if listening is None:
                 raise HTTPException(status_code=409, detail="Activa el router de OmniLLm antes de conectar el cliente a través de él.")
             _, client_key = gateway_store.rotate_client(client, name=client)
-            api_url = f"http://{listening.host}:{listening.port}"
+            host = "127.0.0.1" if listening.host in ("0.0.0.0", "::") else listening.host
+            api_url = f"{gateway_server.scheme}://{host}:{listening.port}"
             model_id = "omnillm"
             api_key = client_key
             engine = f"router · {engine}"
