@@ -1,6 +1,7 @@
 """One-click installer jobs and platform catalogs for inference engines."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -24,6 +25,11 @@ from pydantic import BaseModel, Field
 
 from backend.config_store import ConfigStore, bundle_root, detect_default_engine_paths, platform_key
 from backend.engines.vllm import windows_to_wsl_path
+from backend.harness_loader import (
+    _decode_ed25519_signature,
+    _get_release_public_key_b64,
+    verify_ed25519_signature,
+)
 from backend.models import AppSettings, EngineId, EngineStatus
 
 # Pinned release tags and verified SHA-256 checksums (never `latest` or `| sh`)
@@ -69,6 +75,16 @@ PINNED_BASALT_SHA256: dict[str, str] = {
 
 PINNED_VLLM_VERSION = "0.35.0"
 PINNED_PIP_VERSION = "25.1.1"
+
+KNOWN_GITHUB_RELEASES: dict[str, dict[str, dict[str, str]]] = {
+    "ggml-org/llama.cpp": {
+        PINNED_LLAMACPP_VERSION: PINNED_LLAMACPP_SHA256,
+    },
+    "jesdga95/basalt": {
+        PINNED_BASALT_VERSION: PINNED_BASALT_SHA256,
+    },
+}
+_SIGNED_MANIFEST_NAMES: tuple[str, ...] = ("omnillm-engines.json", "omnillm-manifest.json")
 
 
 def _resolve_vllm_lock_path() -> Path:
@@ -212,59 +228,114 @@ def _fetch_pypi_latest_version(pkg: str, timeout: float = 12.0) -> str:
         return ""
 
 
+def _normalize_hash_map(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for name, sha in raw.items():
+        if isinstance(name, str) and isinstance(sha, str):
+            clean_name = name.strip()
+            clean_sha = sha.strip().lower()
+            if clean_sha.startswith("sha256:"):
+                clean_sha = clean_sha[len("sha256:") :].strip()
+            if clean_name and _HEX64_RE.match(clean_sha):
+                out[clean_name] = clean_sha
+    return out
+
+
+def verify_signed_engine_manifest(
+    manifest_bytes: bytes,
+    sig_raw: bytes,
+    *,
+    repo: str,
+    tag: str,
+) -> dict[str, str]:
+    """Verify an Ed25519-signed engine hash manifest bound to *repo* and *tag*."""
+    if not manifest_bytes or not sig_raw or not repo or not tag:
+        return {}
+    try:
+        pk_bytes = base64.b64decode(_get_release_public_key_b64().strip())
+        sig_bytes = _decode_ed25519_signature(sig_raw)
+    except Exception:
+        return {}
+    if not verify_ed25519_signature(manifest_bytes, sig_bytes, pk_bytes):
+        return {}
+    try:
+        data = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if data.get("repo") == repo and data.get("tag") == tag:
+        return _normalize_hash_map(data.get("assets"))
+    releases = data.get("releases")
+    if isinstance(releases, dict) and isinstance(releases.get(repo), dict):
+        return _normalize_hash_map(releases[repo].get(tag))
+    return {}
+
+
+def _resolve_verified_release_hashes(
+    repo: str,
+    tag: str,
+    rel: Optional[dict[str, Any]] = None,
+) -> dict[str, str]:
+    """Return verified `{asset_name: sha256}` from pinned hashes or an Ed25519-signed manifest."""
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return {}
+    pinned = KNOWN_GITHUB_RELEASES.get(repo, {}).get(clean_tag)
+    if pinned:
+        return _normalize_hash_map(pinned)
+    if not isinstance(rel, dict):
+        return {}
+
+    by_lower = {
+        str(a.get("name") or "").lower(): a
+        for a in (rel.get("assets") or [])
+        if isinstance(a, dict) and a.get("name")
+    }
+    for manifest_name in _SIGNED_MANIFEST_NAMES:
+        m_asset = by_lower.get(manifest_name)
+        s_asset = by_lower.get(f"{manifest_name}.sig")
+        if not m_asset or not s_asset:
+            continue
+        m_url = str(m_asset.get("browser_download_url") or "").strip()
+        s_url = str(s_asset.get("browser_download_url") or "").strip()
+        if not m_url or not s_url:
+            continue
+        try:
+            with httpx.Client(follow_redirects=True, timeout=15.0) as client:
+                mr = client.get(m_url, headers={"User-Agent": "OmniLLm-Updater"})
+                mr.raise_for_status()
+                sr = client.get(s_url, headers={"User-Agent": "OmniLLm-Updater"})
+                sr.raise_for_status()
+            verified = verify_signed_engine_manifest(
+                mr.content,
+                sr.content,
+                repo=repo,
+                tag=clean_tag,
+            )
+            if verified:
+                return verified
+        except Exception:
+            continue
+    return {}
+
+
 def _resolve_release_asset_sha256(
     rel: dict[str, Any],
     asset: dict[str, Any],
     pinned_hashes: dict[str, str],
 ) -> str:
-    """Resolve a verified SHA-256 digest for a GitHub release asset, or '' if unavailable."""
+    """Return the verified SHA-256 for *asset* from *pinned_hashes*, or '' if unverified.
+
+    Never trusts unverified GitHub API `asset["digest"]` or unsigned checksum files
+    hosted alongside the same release.
+    """
     asset_name = str(asset.get("name") or "")
-    if asset_name in pinned_hashes and _HEX64_RE.match(pinned_hashes[asset_name]):
-        return pinned_hashes[asset_name].lower()
-
-    digest = str(asset.get("digest") or "").strip()
-    if digest.lower().startswith("sha256:"):
-        digest = digest[len("sha256:") :].strip()
-    if _HEX64_RE.match(digest):
-        return digest.lower()
-
-    assets = rel.get("assets") or []
-    candidate_checksum_names = {
-        "sha256sums",
-        "sha256sums.txt",
-        "sha256sum.txt",
-        "checksums.txt",
-        f"{asset_name}.sha256".lower(),
-    }
-    for cand in assets:
-        if not isinstance(cand, dict):
-            continue
-        cname = str(cand.get("name") or "")
-        if cname.lower() not in candidate_checksum_names:
-            continue
-        dl_url = str(cand.get("browser_download_url") or "").strip()
-        if not dl_url:
-            continue
-        try:
-            with httpx.Client(follow_redirects=True, timeout=15.0) as client:
-                r = client.get(dl_url, headers={"User-Agent": "OmniLLm-Updater"})
-                r.raise_for_status()
-                text = r.text
-        except Exception:
-            continue
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        # Single-file `<name>.sha256` may contain only the hash.
-        if cname.lower() == f"{asset_name}.sha256".lower() and lines:
-            first_tok = lines[0].split()[0].strip()
-            if _HEX64_RE.match(first_tok):
-                return first_tok.lower()
-        for ln in lines:
-            parts = ln.split()
-            if len(parts) >= 2:
-                h_cand = parts[0].strip()
-                f_cand = parts[-1].lstrip("*./").strip()
-                if _HEX64_RE.match(h_cand) and (f_cand == asset_name or Path(f_cand).name == asset_name):
-                    return h_cand.lower()
+    sha = str((pinned_hashes or {}).get(asset_name) or "").strip()
+    if _HEX64_RE.match(sha):
+        return sha.lower()
     return ""
 
 
@@ -618,6 +689,48 @@ class EngineInstallerService:
             ordered = [self._update_cache[eid].model_copy(deep=True) for eid in target_ids if eid in self._update_cache]
         return ordered
 
+    def _populate_github_release_update(
+        self,
+        base: EngineUpdateStatus,
+        status: EngineStatus,
+        *,
+        repo: str,
+        pinned_version: str,
+        supported: bool,
+        install_dir_label: str,
+    ) -> None:
+        rel = _fetch_github_latest_release(repo)
+        latest_ver = str(rel.get("tag_name") or "").strip()
+        base.latest_version = latest_ver
+        base.release_url = str(rel.get("html_url") or base.release_url)
+        base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
+        if not (status.installed and supported):
+            base.can_update = False
+            base.method = "manual"
+            return
+
+        verified_hashes = _resolve_verified_release_hashes(repo, latest_ver, rel)
+        if verified_hashes:
+            base.can_update = True
+            base.method = "github_release"
+            base.command_preview = (
+                f"Descargar {repo} {latest_ver}, verificar SHA-256 y extraer en {install_dir_label}"
+            )
+        elif is_newer_engine_version(status.version, pinned_version):
+            base.latest_version = pinned_version
+            base.release_url = f"https://github.com/{repo}/releases/tag/{pinned_version}"
+            base.update_available = True
+            base.can_update = True
+            base.method = "github_release"
+            base.command_preview = (
+                f"Descargar {repo} {pinned_version}, verificar SHA-256 y extraer en {install_dir_label}"
+            )
+        else:
+            base.can_update = False
+            base.method = "manual"
+            if base.update_available and latest_ver:
+                base.notes = f"{repo} {latest_ver} no está en la lista de versiones verificadas; actualiza OmniLLm."
+
     def _check_single_engine_update(
         self,
         status: EngineStatus,
@@ -704,20 +817,14 @@ class EngineInstallerService:
                     base.method = "brew_upgrade"
                     base.command_preview = "brew upgrade llama.cpp"
                 else:
-                    rel = _fetch_github_latest_release("ggml-org/llama.cpp")
-                    latest_ver = str(rel.get("tag_name") or "").strip()
-                    base.latest_version = latest_ver
-                    base.release_url = str(rel.get("html_url") or base.release_url)
-                    base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
-                    if status.installed and plat in ("windows", "linux"):
-                        base.can_update = True
-                        base.method = "github_release"
-                        base.command_preview = (
-                            f"Descargar ggml-org/llama.cpp {latest_ver}, verificar SHA-256 y extraer en data/engines/llamacpp"
-                        )
-                    else:
-                        base.can_update = False
-                        base.method = "manual"
+                    self._populate_github_release_update(
+                        base,
+                        status,
+                        repo="ggml-org/llama.cpp",
+                        pinned_version=PINNED_LLAMACPP_VERSION,
+                        supported=plat in ("windows", "linux"),
+                        install_dir_label="data/engines/llamacpp",
+                    )
                 return base
 
             if status.id == "ollama":
@@ -753,20 +860,23 @@ class EngineInstallerService:
 
             if status.id == "basalt":
                 base.release_url = "https://github.com/jesdga95/basalt/releases"
-                rel = _fetch_github_latest_release("jesdga95/basalt")
-                latest_ver = str(rel.get("tag_name") or "").strip()
-                base.latest_version = latest_ver
-                base.release_url = str(rel.get("html_url") or base.release_url)
-                base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
                 if plat == "darwin":
+                    rel = _fetch_github_latest_release("jesdga95/basalt")
+                    latest_ver = str(rel.get("tag_name") or "").strip()
+                    base.latest_version = latest_ver
+                    base.release_url = str(rel.get("html_url") or base.release_url)
+                    base.update_available = bool(status.installed and is_newer_engine_version(status.version, latest_ver))
                     base.can_update = False
                     base.method = "unsupported"
                     base.notes = "No disponible en macOS (solo NVIDIA CUDA Windows/Linux)."
                 else:
-                    base.can_update = bool(status.installed)
-                    base.method = "github_release"
-                    base.command_preview = (
-                        f"Descargar jesdga95/basalt {latest_ver}, verificar SHA-256 y extraer en data/engines/basalt"
+                    self._populate_github_release_update(
+                        base,
+                        status,
+                        repo="jesdga95/basalt",
+                        pinned_version=PINNED_BASALT_VERSION,
+                        supported=True,
+                        install_dir_label="data/engines/basalt",
                     )
                 return base
 
@@ -1248,38 +1358,46 @@ class EngineInstallerService:
             elif status.method == "github_release":
                 if status.engine == "llamacpp":
                     repo = "ggml-org/llama.cpp"
-                    pinned_hashes = PINNED_LLAMACPP_SHA256
                     bins = ("llama-server.exe",) if plat == "windows" else ("llama-server",)
                     prefer_cuda = _has_nvidia_gpu()
                 elif status.engine == "basalt":
                     repo = "jesdga95/basalt"
-                    pinned_hashes = PINNED_BASALT_SHA256
                     bins = ("basalt.exe",) if plat == "windows" else ("basalt",)
                     prefer_cuda = True
                 else:
                     raise RuntimeError(f"Actualización por GitHub Release no soportada para {status.engine}.")
 
+                target_tag = (status.latest_version or "").strip()
                 rel = (
-                    _fetch_github_release_by_tag(repo, status.latest_version)
-                    if status.latest_version
+                    _fetch_github_release_by_tag(repo, target_tag)
+                    if target_tag
                     else _fetch_github_latest_release(repo)
                 )
+                effective_tag = str(rel.get("tag_name") or target_tag).strip()
+                pinned_hashes = _resolve_verified_release_hashes(repo, effective_tag, rel)
+                if not pinned_hashes:
+                    raise RuntimeError(
+                        f"{repo} {effective_tag or '(sin tag)'} no está en la lista de versiones verificadas "
+                        "(sin SHA-256 fijado ni manifiesto firmado); actualiza OmniLLm."
+                    )
+
                 assets = rel.get("assets") or []
                 arch = platform.machine().lower()
                 is_arm = arch in ("arm64", "aarch64")
+                allowed = set(pinned_hashes.keys())
                 ranked = sorted(
                     assets,
-                    key=lambda a: _score_release_asset(a, plat, is_arm, prefer_cuda),
+                    key=lambda a: _score_release_asset(a, plat, is_arm, prefer_cuda, allowed_names=allowed),
                     reverse=True,
                 )
                 chosen = (
                     ranked[0]
-                    if ranked and _score_release_asset(ranked[0], plat, is_arm, prefer_cuda) > 0
+                    if ranked and _score_release_asset(ranked[0], plat, is_arm, prefer_cuda, allowed_names=allowed) > 0
                     else None
                 )
                 if chosen is None:
                     raise RuntimeError(
-                        f"No se encontró un paquete compatible para {plat}/{arch} en {repo} ({status.latest_version})."
+                        f"No se encontró un paquete compatible para {plat}/{arch} en {repo} ({effective_tag})."
                     )
                 asset_name = str(chosen["name"])
                 expected_sha = _resolve_release_asset_sha256(rel, chosen, pinned_hashes)
