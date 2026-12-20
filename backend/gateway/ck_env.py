@@ -31,7 +31,8 @@ ENV_ENGINE_TOKEN = "OMNILLM_CK_ENGINE_TOKEN"
 ENV_CONFIDENTIAL_URL = "OMNILLM_CK_CONFIDENTIAL_ENGINE_URL"
 ENV_CONFIDENTIAL_TOKEN = "OMNILLM_CK_CONFIDENTIAL_ENGINE_TOKEN"
 ENV_HUB_URL = "OMNILLM_CK_HUB_URL"
-ENV_VARS = (ENV_ENGINE_URL, ENV_ENGINE_TOKEN, ENV_CONFIDENTIAL_URL, ENV_CONFIDENTIAL_TOKEN, ENV_HUB_URL)
+ENV_HUB_TOKEN = "OMNILLM_CK_HUB_TOKEN"
+ENV_VARS = (ENV_ENGINE_URL, ENV_ENGINE_TOKEN, ENV_CONFIDENTIAL_URL, ENV_CONFIDENTIAL_TOKEN, ENV_HUB_URL, ENV_HUB_TOKEN)
 
 MANAGED_MESSAGE = (
     "Los motores de Context Kernel los gestiona quien arrancó OmniLLm (variables OMNILLM_CK_*, p. ej. la plataforma): "
@@ -50,9 +51,14 @@ class ExternalContext:
     confidential_url: str
     confidential_token: str
     hub_url: str
+    hub_token: str = ""
 
     def token(self, engine: str) -> str:
-        return self.confidential_token if engine == "confidencial" else self.normal_token
+        if engine == "confidencial":
+            return self.confidential_token
+        if engine == "hub":
+            return self.hub_token
+        return self.normal_token
 
 
 def _url(value: str) -> str:
@@ -79,4 +85,5 @@ def load_external_context(environ: Optional[Mapping[str, str]] = None) -> Option
         confidential_url=confidential,
         confidential_token=(env.get(ENV_CONFIDENTIAL_TOKEN) or "").strip(),
         hub_url=_url(env.get(ENV_HUB_URL, "")).rstrip("/"),
+        hub_token=(env.get(ENV_HUB_TOKEN) or env.get("CK_HUB_TOKEN") or "").strip(),
     )

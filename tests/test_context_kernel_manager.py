@@ -91,7 +91,7 @@ def test_lifecycle_env_scrubbing_keyring_sync_and_token_redaction(
     spawned: list[FakePopen] = []
 
     def fake_spawner(cmd: list[str], **kwargs: Any) -> FakePopen:
-        tok = kwargs["env"].get("CK_HTTP_TOKEN", "")
+        tok = kwargs["env"].get("CK_HTTP_TOKEN", "") or kwargs["env"].get("CK_HUB_TOKEN", "")
         proc = FakePopen(
             cmd,
             cwd=kwargs["cwd"],
@@ -123,7 +123,10 @@ def test_lifecycle_env_scrubbing_keyring_sync_and_token_redaction(
 
     hub_proc, normal_proc, conf_proc = spawned[0], spawned[1], spawned[2]
 
-    # 1. Hub never inherits CK_CONFIDENTIAL or CK_PROJECT, and receives local loopback LLM URL.
+    # 1. Hub never inherits CK_CONFIDENTIAL or CK_PROJECT, receives CK_HUB_TOKEN and local loopback LLM URL.
+    hub_tok = gw_store.context_token("hub")
+    assert hub_tok.startswith("ckh_")
+    assert hub_proc.env["CK_HUB_TOKEN"] == hub_tok
     assert "CK_CONFIDENTIAL" not in hub_proc.env
     assert "CK_PROJECT" not in hub_proc.env
     assert hub_proc.env["CK_LLM_BASE_URL"] == "http://127.0.0.1:8080/v1"
@@ -145,14 +148,15 @@ def test_lifecycle_env_scrubbing_keyring_sync_and_token_redaction(
     # 4. Secrets never touch JSON files on disk, and GatewayStore URLs are synced automatically.
     on_disk_ck = (data_dir / "context_kernel.json").read_text(encoding="utf-8")
     on_disk_gw = (data_dir / "gateway.json").read_text(encoding="utf-8")
-    assert normal_tok not in on_disk_ck and conf_tok not in on_disk_ck
-    assert normal_tok not in on_disk_gw and conf_tok not in on_disk_gw
+    assert normal_tok not in on_disk_ck and conf_tok not in on_disk_ck and hub_tok not in on_disk_ck
+    assert normal_tok not in on_disk_gw and conf_tok not in on_disk_gw and hub_tok not in on_disk_gw
     assert st["gateway_sync"]["synced"] is True
     assert gw_store.get_context_settings().normal_url == "http://127.0.0.1:18766/mcp"
     assert gw_store.get_context_settings().confidential_url == "http://127.0.0.1:18767/mcp"
 
     # 5. Logs redact raw tokens.
     logs = mgr.get_logs()
+    assert all(hub_tok not in line for line in logs["hub"])
     assert all(normal_tok not in line for line in logs["normal_engine"])
     assert all(conf_tok not in line for line in logs["confidential_engine"])
 
@@ -161,6 +165,7 @@ def test_lifecycle_env_scrubbing_keyring_sync_and_token_redaction(
     assert rotated["running"] is True
     assert gw_store.context_token("normal") != normal_tok
     assert gw_store.context_token("confidencial") != conf_tok
+    assert gw_store.context_token("hub") != hub_tok
 
     # 7. Clean stop terminates all processes.
     stopped = asyncio.run(mgr.stop())
@@ -248,6 +253,38 @@ def test_router_proxy_allowlist_and_local_only_protection(tmp_path: Path, monkey
         assert ok_create.status_code == 200
         assert ok_create.json()["project_id"] == "nuevo"
         assert seen_requests[0] == ("GET", "/api/projects", "127.0.0.1:8765")
+
+
+def test_ck_hub_token_sent_by_proxy_and_project_flags(tmp_path: Path) -> None:
+    from backend.gateway.ck_projects import HubProjectFlags
+
+    data_dir = tmp_path / "hub_tok_data"
+    gw_store = GatewayStore(data_dir, _secret_store(data_dir))
+    mgr = ContextKernelManager(data_dir, gw_store)
+    hub_tok = mgr.ensure_hub_token()
+    assert hub_tok.startswith("ckh_")
+
+    seen_auth: list[str] = []
+
+    def auth_hub(req: httpx.Request) -> httpx.Response:
+        seen_auth.append(req.headers.get("authorization", ""))
+        if req.headers.get("authorization") != f"Bearer {hub_tok}":
+            return httpx.Response(401, json={"error": "unauthorized"})
+        return httpx.Response(200, json={"items": [{"project_id": "nda", "confidential": True}]})
+
+    mini = FastAPI()
+    mini.include_router(create_ck_router(mgr, hub_transport=httpx.MockTransport(auth_hub)), prefix="/api/context-kernel")
+    with TestClient(mini) as client:
+        res = client.get("/api/context-kernel/hub/projects")
+        assert res.status_code == 200
+
+    flags = HubProjectFlags(
+        lambda: "http://127.0.0.1:8765",
+        hub_token=lambda: gw_store.context_token("hub"),
+        transport=httpx.MockTransport(auth_hub),
+    )
+    assert asyncio.run(flags.is_confidential("nda")) is True
+    assert seen_auth == [f"Bearer {hub_tok}", f"Bearer {hub_tok}"]
 
 
 def _free_ports(count: int = 3) -> list[int]:

@@ -115,6 +115,9 @@ def create_ck_router(
             "Accept": "application/json",
             "Host": parsed_base.netloc or "127.0.0.1:8765",
         }
+        hub_tok = manager.hub_token()
+        if hub_tok:
+            headers["Authorization"] = f"Bearer {hub_tok}"
         if raw_body is not None:
             headers["Content-Type"] = "application/json"
 
