@@ -165,6 +165,37 @@ equipos pueden tenerse como nodo el uno al otro.
 **NDA:** un nodo tiene que estar en una dirección privada, y una petición confidencial solo va a los que declaran privado su
 modelo. Entre dos OmniLLm sueltos viaja sin cifrar por la red local, como con cualquier backend `http://`.
 
+## Red P2P: compartir modelos con gente de otros sitios
+
+Lo mismo que los nodos, pero entre equipos de sitios distintos y por invitación. Quien entra **comparte el modelo local de
+su equipo** con los miembros y **puede usar los suyos**. Está apagada hasta que se entra en **Router → Red P2P** con un
+código de invitación.
+
+**El equipo que responde puede leer la petición entera.** Ningún cifrado lo evita: su motor necesita el texto. Invita solo
+a quien le confiarías lo que preguntas.
+
+**Cuándo se usa.** Primero, este equipo y sus nodos. La red entra cuando ninguno tiene hueco, cuando no hay ningún motor en
+marcha, o cuando un cliente pide por su nombre un modelo que solo tiene la red (salen en `GET /v1/models` con
+`owned_by: "p2p"`). Si falla, vuelve a este equipo. `X-OmniLLm-Backend` dice `p2p:<id>` y la privacidad es `publico`.
+
+**Lo que nunca sale:** lo confidencial (NDA), y las peticiones con direcciones de imágenes, audio o archivos.
+
+**Lo que un miembro puede pedir aquí:** un chat (`/v1/chat/completions`, `/v1/messages`) al motor local, con texto e
+imágenes incluidas, hasta 8 MB y las peticiones a la vez que se elijan (una, si no se cambia). Nada más del router: ni
+otros backends, ni proyectos, ni opciones propias del motor. Un modelo servido desde la nube no se comparte. Su uso sale
+en Consumo como `p2p-<id>`.
+
+**Cómo se conectan.** El servidor (`p2p_server/`, por defecto `https://p2p.cbrian.es`) solo guarda la lista: miembros, quién
+está conectado, su modelo y su ocupación. También presenta a dos equipos entre sí; las peticiones y las respuestas van por
+una conexión WebRTC directa y cifrada, sin abrir puertos en el router de casa. Cada instalación tiene una clave Ed25519
+(en el almacén de secretos) y firma cada conexión, así que el servidor no puede ponerse en medio.
+
+- Para conocer su dirección pública, cada equipo consulta un servidor STUN (el de Google, salvo que el de la red diga
+  otro). Los miembros se ven la IP entre sí.
+- No hay repetidor: si las dos redes son muy restrictivas (algunos móviles y empresas), la conexión directa no se abre y se
+  usa otro equipo. El que no responde se deja un minuto.
+- La primera petición a un equipo tarda algo más, mientras se abre la conexión; después queda abierta cinco minutos.
+
 ## Backends: privados y públicos
 
 Cada backend es **privado** (un servidor bajo tu control: este equipo, tu LAN, tu empresa) o **público** (una API

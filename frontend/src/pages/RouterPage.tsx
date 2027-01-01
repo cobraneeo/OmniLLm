@@ -18,6 +18,7 @@ import { EMPTY_TARIFF, TariffFields, UsageCard, formatCost } from './RouterUsage
 import { UsersCard, isUser } from './RouterUsers'
 import { ProviderPicker } from './ProviderPicker'
 import { NodesCard } from './RouterNodes'
+import { P2PCard } from './RouterP2P'
 import { RoutesCard } from './RouterRoutes'
 import { SERVICE_ROUTER_NOTE } from '../serviceMode'
 
@@ -599,6 +600,7 @@ export const RouterPage: React.FC<{ showUsage?: boolean; view?: RouterView; serv
       </div>
 
       <NodesCard onError={setError} />
+      <P2PCard onError={setError} />
 
       {/* ── Backends ───────────────────────────────────────────────── */}
       <div className="card">

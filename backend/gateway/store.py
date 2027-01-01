@@ -27,6 +27,7 @@ from backend.gateway.models import (
     GatewayRoute,
     GatewayState,
     NodeSettings,
+    P2PSettings,
 )
 from backend.gateway.usage import Tariff, UsageSettings
 from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
@@ -209,6 +210,23 @@ class GatewayStore:
             self._state.node_settings = settings.model_copy()
             self._save()
             return self.get_node_settings()
+
+    # ── P2P network ──────────────────────────────────────────────────────
+    def get_p2p_settings(self) -> P2PSettings:
+        with self._lock:
+            return self._state.p2p.model_copy()
+
+    def set_p2p_settings(self, settings: P2PSettings) -> None:
+        with self._lock:
+            self._state.p2p = settings.model_copy()
+            self._save()
+
+    def get_p2p_secret(self) -> str:
+        """This installation's private key: who it is in the network."""
+        return self._secrets.get_secret("gateway_p2p_identity")
+
+    def set_p2p_secret(self, secret: str) -> None:
+        self._secrets.set_secret("gateway_p2p_identity", secret)
 
     def list_nodes(self, *, mask: bool = False) -> list[GatewayNode]:
         with self._lock:

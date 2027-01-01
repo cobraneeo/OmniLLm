@@ -1,0 +1,21 @@
+# Detrás de un proxy con HTTPS: no abre puertos en el equipo.
+services:
+  omnillm-p2p:
+    build: .
+    container_name: omnillm-p2p
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    environment:
+      P2P_HOST: ${P2P_HOST:?nombre público del servidor, por ejemplo p2p.cbrian.es}
+    volumes: ["datos:/datos"]
+    networks: [proxy]
+volumes:
+  datos:
+networks:
+  proxy:
+    external: true
+    name: ${P2P_RED:?red de Docker del proxy}

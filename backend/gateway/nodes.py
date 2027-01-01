@@ -28,6 +28,7 @@ import uuid
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -43,6 +44,8 @@ from backend.gateway.models import (
     RouteError,
     RouteTarget,
 )
+from backend.gateway.p2p import MODEL_HEADER, P2P_HOST_SUFFIX, P2P_PREFIX, P2PNetwork, p2p_key
+from backend.gateway.p2p_guard import SERVED_PATHS, NotServed, clean_body
 from backend.gateway.privacy import direct_transport
 from backend.gateway.routing import effective_privacy, resolve_route
 from backend.gateway.store import GatewayStore
@@ -57,6 +60,8 @@ NODE_FAILED_ROLE = "nodo:fallido"
 POLL_S = 3.0
 POLL_TIMEOUT = httpx.Timeout(3.0)
 MAX_CONVERSATIONS = 1000
+#: Members of the P2P network tried for one request.
+MAX_P2P_TRIES = 3
 
 
 @dataclass
@@ -165,6 +170,8 @@ class NodePool:
         self._store = store
         self._active_engine = active_engine
         self._transport = transport
+        #: The P2P network, set by the router that has one.
+        self.p2p: Optional[P2PNetwork] = None
         #: Tells this router from another one: a node that answers with it is this same machine.
         self.instance = uuid.uuid4().hex
         self.inflight: Counter[str] = Counter()
@@ -322,6 +329,9 @@ class NodePool:
 
     def failed(self, key: str) -> None:
         """It could not be reached: out until it answers the next time it is asked."""
+        if key.startswith(P2P_PREFIX) and self.p2p is not None:
+            self.p2p.failed(key)
+            return
         status = self._status.get(key.removeprefix(NODE_PREFIX)) if key.startswith(NODE_PREFIX) else None
         if status is not None:
             status.online, status.error = False, "Dejó de responder."
@@ -385,15 +395,22 @@ class NodePool:
         inbound: ApiFormat,
         body: dict[str, Any],
         client_id: str,
+        path: str = "chat/completions",
     ) -> list[RouteTarget]:
         """Who should serve this request, the best first and the rest in case it fails. Empty: nothing to share, the
         usual rules decide."""
         settings = self._store.get_node_settings()
         requested = (model or "").strip()
-        if not settings.enabled or "/" in requested or not any(n.enabled for n in self._store.list_nodes()):
+        if "/" in requested:
             return []
-        await self._ensure_known()
-        members = self._members(requested, settings, confidential=confidential, engine=engine, inbound=inbound)
+        members: list[_Member] = []
+        if settings.enabled and any(n.enabled for n in self._store.list_nodes()):
+            await self._ensure_known()
+            members = self._members(requested, settings, confidential=confidential, engine=engine, inbound=inbound)
+        if not any(m.free for m in members):
+            far = self._p2p_targets(requested, confidential=confidential, engine=engine, inbound=inbound, body=body, path=path)
+            if far:
+                return self._with_p2p(far, members, requested, confidential=confidential, engine=engine)
         if not any(m.target.backend_id != LOCAL_BACKEND_ID for m in members):
             return []
         needed = estimate_input_tokens(body)
@@ -406,6 +423,61 @@ class NodePool:
             home = self._homes.get(conversation_key(client_id, body))
             members.sort(key=lambda m: 0 if m.free and m.target.backend_id == home else 1)  # stable: the rest as they were
         return [m.target for m in members]
+
+    def _p2p_targets(
+        self, requested: str, *, confidential: bool, engine: Optional[ActiveEngine], inbound: ApiFormat,
+        body: dict[str, Any], path: str,
+    ) -> list[RouteTarget]:
+        """Members of the P2P network that can take this request now."""
+        if self.p2p is None or confidential or path not in SERVED_PATHS:
+            return []
+        members = self.p2p.available()
+        if not members:
+            return []
+        try:
+            clean_body(body)
+        except NotServed:
+            return []
+        alias = requested.lower() in ACTIVE_MODEL_ALIASES
+        own = (engine.model, engine.served_model) if engine else None
+        if not alias:
+            # A name one of this router's own backends answers to is never taken by a member that says it has it.
+            with contextlib.suppress(RouteError):
+                resolve_route(requested, confidential=False, backends=self._store.list_backends(), engine=None)
+                return []
+            members = [m for m in members if same_model((requested, ""), (m.model, ""))]
+        elif own and self._store.get_p2p_settings().same_model:
+            members = [m for m in members if same_model(own, (m.model, ""))]
+        needed = estimate_input_tokens(body)
+        return [
+            RouteTarget(
+                backend_id=p2p_key(m.id), backend_name=f"P2P · {m.name or m.id[:12]}",
+                base_url=f"http://{m.id}{P2P_HOST_SUFFIX}/v1", api_format=inbound,
+                extra_headers={MODEL_HEADER: quote(m.model)}, privacy="publico", upstream_model="omnillm",
+                public_model=requested or "omnillm", context_window=m.context,
+            )
+            for m in members if not m.context or needed <= m.context
+        ][:MAX_P2P_TRIES]
+
+    def _with_p2p(
+        self, far: list[RouteTarget], own: list[_Member], requested: str, *, confidential: bool, engine: Optional[ActiveEngine]
+    ) -> list[RouteTarget]:
+        """The network, unless this machine is free; and this machine and its nodes, full, in case the network fails."""
+        if own:
+            return [*far, *(m.target for m in sorted(own, key=lambda m: (m.ratio, m.order)))]
+        try:
+            local = resolve_route(requested, confidential=confidential, backends=[], engine=engine)
+        except RouteError:
+            return far
+        if self._load(LOCAL_BACKEND_ID) < self.local_slots(engine):
+            return []
+        return [*far, local]
+
+    def p2p_models(self) -> list[ModelEntry]:
+        """What the network offers now, for ``GET /v1/models``: by its name, if nothing here has it."""
+        found = {model_key(m.model): m for m in reversed(self.p2p.available())} if self.p2p is not None else {}
+        return [ModelEntry(id=m.model, backend_id=p2p_key(m.id), privacy="publico", upstream_model=m.model, owned_by="p2p")
+                for m in found.values()]
 
     def answered(self, key: str, client_id: str, body: dict[str, Any]) -> None:
         """``key`` has begun to answer: it counts, and the conversation now lives there."""

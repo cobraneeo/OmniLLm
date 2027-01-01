@@ -458,6 +458,45 @@ export interface GatewayNodeView extends GatewayNodeDraft {
   served: number
 }
 
+/** One OmniLLm of the P2P network (`backend/gateway/p2p.py`). */
+export interface P2PMember {
+  id: string
+  name: string
+  admin: boolean
+  online: boolean
+  me: boolean
+  model: string
+  context: number | null
+  slots: number
+  active: number
+  version: string
+  /** There is an open direct connection with it. */
+  direct: boolean
+  unreachable: boolean
+  /** Requests of this machine it has answered, and the other way round. */
+  used: number
+  given: number
+}
+
+export interface P2PSettings {
+  enabled: boolean
+  joined: boolean
+  server: string
+  name: string
+  share_slots: number
+  same_model: boolean
+}
+
+export interface P2PView {
+  settings: P2PSettings
+  connected: boolean
+  error: string
+  admin: boolean
+  id: string
+  sharing: { model: string; slots: number; serving: number; free: number }
+  members: P2PMember[]
+}
+
 export interface GatewayNodesView {
   settings: GatewayNodeSettings
   local: { running: boolean; model: string; active: number; total_slots: number; served: number }

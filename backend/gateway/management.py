@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
 from backend.gateway.ck_env import MANAGED_MESSAGE, ContextManagedExternally
@@ -32,10 +32,12 @@ from backend.gateway.models import (
     GatewayNode,
     GatewayRoute,
     NodeSettings,
+    P2PSettings,
     RouteError,
     same_engine_endpoint,
 )
 from backend.gateway.node_discovery import discover, fetch_certificate, fingerprint
+from backend.gateway.p2p import P2PError
 from backend.gateway.pairing import PairingClient, PairingError, slug
 from backend.gateway.routing import resolve_route, route_privacy
 from backend.gateway.self_hosts import own_ips
@@ -46,6 +48,15 @@ from micro_harness.local_only import is_loopback_host
 from micro_harness.secrets import is_masked_or_empty, mask_secret
 from backend.gateway.catalog import provider_catalog
 from backend.gateway.privacy import NOT_PRIVATE_HOST_MESSAGE, is_private_host, is_private_url, url_host
+
+
+class P2PUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    server: Optional[str] = None
+    name: Optional[str] = None
+    share_slots: Optional[int] = None
+    same_model: Optional[bool] = None
+    invite: str = ""
 
 
 class ClientCreate(BaseModel):
@@ -374,6 +385,62 @@ def create_gateway_router(
             raise HTTPException(404, "Nodo no encontrado.")
         server.app.state.nodes.forget(node_id)
         return await server.app.state.nodes.view()
+
+    # ── P2P network ──────────────────────────────────────────────────────
+    def p2p_view() -> dict[str, Any]:
+        pool = server.app.state.nodes
+        return pool.p2p.view(pool.served)
+
+    @router.get("/p2p")
+    async def get_p2p() -> dict[str, Any]:
+        return p2p_view()
+
+    @router.put("/p2p")
+    async def put_p2p(body: P2PUpdate) -> dict[str, Any]:
+        """Settings, pausing and, with an invitation, getting in."""
+        before = store.get_p2p_settings()
+        try:
+            settings = P2PSettings.model_validate({**before.model_dump(), **body.model_dump(exclude={"invite"}, exclude_none=True)})
+        except ValidationError as exc:
+            raise HTTPException(400, str(exc.errors()[0]["msg"]).removeprefix("Value error, ")) from exc
+        invite = body.invite.strip()
+        if settings.server != before.server and before.joined and not invite:
+            raise HTTPException(400, "Para cambiar de red hace falta una invitación de la otra.")
+        if invite:
+            settings.enabled = settings.joined = True
+        elif settings.enabled and not settings.joined:
+            raise HTTPException(400, "Para entrar en la red hace falta una invitación.")
+        if settings.enabled and not server.running:
+            raise HTTPException(409, "Activa antes el router.")
+        try:
+            await server.app.state.p2p.configure(settings, invite)
+        except P2PError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return p2p_view()
+
+    async def p2p_order(kind: str, **data: Any) -> dict[str, Any]:
+        try:
+            return await server.app.state.p2p.ask(kind, **data)
+        except P2PError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/p2p/invites")
+    async def p2p_invite() -> dict[str, str]:
+        return {"code": str((await p2p_order("invite")).get("code") or "")}
+
+    @router.delete("/p2p/members/{member}")
+    async def p2p_expel(member: str) -> dict[str, Any]:
+        await p2p_order("expel", id=member)
+        server.app.state.p2p.members.pop(member, None)
+        return p2p_view()
+
+    @router.post("/p2p/leave")
+    async def p2p_leave() -> dict[str, Any]:
+        try:
+            await server.app.state.p2p.leave()
+        except P2PError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return p2p_view()
 
     # ── composite routes (fusion, fallback) ──────────────────────────────
     def route_view(route: GatewayRoute) -> dict[str, Any]:

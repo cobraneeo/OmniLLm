@@ -63,6 +63,8 @@ class GatewayServer:
         nodes = getattr(self.app.state, "nodes", None)
         if nodes is not None:
             await nodes.start()  # keep asking the other OmniLLm how busy they are
+            if nodes.p2p is not None:
+                await nodes.p2p.start()
         logger.info("gateway listening on http://%s:%d", config.host, config.port)
 
     @staticmethod
@@ -80,6 +82,8 @@ class GatewayServer:
         nodes = getattr(self.app.state, "nodes", None)
         if nodes is not None:
             await nodes.stop()
+            if nodes.p2p is not None:
+                await nodes.p2p.stop()
         if server is not None:
             server.should_exit = True
         if task is not None:

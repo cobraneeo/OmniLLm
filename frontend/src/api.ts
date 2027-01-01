@@ -39,6 +39,8 @@ import {
   GatewayNodeFound,
   GatewayNodeSettings,
   GatewayNodesView,
+  P2PSettings,
+  P2PView,
   GatewayRecentEntry,
   PairingRequest,
   GatewayRoute,
@@ -282,6 +284,13 @@ export const api = {
     request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteGatewayBackend: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getP2P: () => request<P2PView>('/api/gateway/p2p'),
+  /** Settings; with `invite` it gets in, and answers when it knows whether it did. */
+  setP2P: (s: Partial<P2PSettings> & { invite?: string }) =>
+    request<P2PView>('/api/gateway/p2p', { method: 'PUT', body: JSON.stringify(s) }),
+  inviteP2P: () => request<{ code: string }>('/api/gateway/p2p/invites', { method: 'POST' }),
+  expelP2P: (id: string) => request<P2PView>(`/api/gateway/p2p/members/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  leaveP2P: () => request<P2PView>('/api/gateway/p2p/leave', { method: 'POST' }),
   getGatewayNodes: () => request<GatewayNodesView>('/api/gateway/nodes'),
   setGatewayNodeSettings: (s: GatewayNodeSettings) =>
     request<GatewayNodesView>('/api/gateway/nodes-settings', { method: 'PUT', body: JSON.stringify(s) }),

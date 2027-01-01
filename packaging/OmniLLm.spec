@@ -57,7 +57,7 @@ hiddenimports = [
     *collect_submodules("backend"),
 ]
 
-packages_to_collect = ["webview", "hf_xet", "keyring"]
+packages_to_collect = ["webview", "hf_xet", "keyring", "aiortc", "aioice", "av", "pylibsrtp", "google_crc32c"]
 if IS_WIN:
     packages_to_collect.extend(["pythonnet", "clr_loader"])
 

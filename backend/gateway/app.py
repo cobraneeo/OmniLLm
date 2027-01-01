@@ -45,6 +45,7 @@ from backend.gateway.models import (
 )
 from backend.gateway.nodes import FORWARDED_HEADER, NODE_FAILED_ROLE, NodePool, pinned_transport
 from backend.gateway.pairing import PairingDesk, PairingError
+from backend.gateway.p2p import P2P_PREFIX, P2PNetwork
 from backend.gateway.privacy import direct_transport, is_private_url
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
@@ -468,6 +469,8 @@ def create_gateway_app(
     app.state.usage = usage
     nodes = NodePool(store, active_engine, transport=transport)
     app.state.nodes = nodes
+    p2p = nodes.p2p = P2PNetwork(store, own_status=nodes.own_status, inflight=nodes.inflight, app=app)
+    app.state.p2p = p2p
     desk = PairingDesk()
     app.state.pairing = desk
     # Remembered OpenAI Chat Completions parameter quirks per (backend_id, upstream_model).
@@ -498,6 +501,9 @@ def create_gateway_app(
         return anthropic_error(status, message) if fmt == "anthropic" else openai_error(status, code, message)
 
     def authenticate(request: Request, fmt: ApiFormat = "openai") -> GatewayClient | JSONResponse:
+        member = getattr(request.state, "p2p_client", None)
+        if member is not None:  # set in memory by `P2PNetwork._call_router`
+            return member
         if any(name in request.headers for name in PLATFORM_HEADERS):
             # The Plataforma's gateway vouches for an account: never tried as an omk_ key, never a saved client.
             account = platform_account(request, trusted_token)
@@ -642,6 +648,12 @@ def create_gateway_app(
         if FORWARDED_HEADER not in request.headers and not any(e.id == "omnillm" for e in entries):
             shared = await nodes.model_entry(confidential=confidential)
             entries = [shared, *entries] if shared else entries
+        if FORWARDED_HEADER not in request.headers and not confidential:
+            here = {e.id.lower() for e in entries}
+            far = [e for e in nodes.p2p_models() if e.id.lower() not in here]
+            if far and "omnillm" not in here:
+                far.insert(0, far[0].model_copy(update={"id": "omnillm", "upstream_model": "omnillm"}))
+            entries = [*entries, *far]
         return {
             "object": "list",
             "data": [
@@ -699,7 +711,7 @@ def create_gateway_app(
             with nodes.using(target.backend_id):
                 async with httpx.AsyncClient(
                     timeout=UPSTREAM_TIMEOUT, follow_redirects=False,
-                    transport=transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url),
+                    transport=p2p.transport_for(target.base_url) or transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url),
                 ) as http:
                     r = await http.post(url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
         except httpx.HTTPError as exc:
@@ -794,7 +806,7 @@ def create_gateway_app(
             if spec is None:
                 if FORWARDED_HEADER not in request.headers:  # a node that already shared it out sent it here
                     candidates = await nodes.plan(model, confidential=confidential, engine=engine, inbound=inbound,
-                                                  body=body, client_id=client.id)
+                                                  body=body, client_id=client.id, path=path)
                 shared = bool(candidates)
                 if not shared:
                     candidates = [resolve_route(model, confidential=confidential, backends=backends, engine=engine)]
@@ -1073,9 +1085,9 @@ def create_gateway_app(
             prefetched_content = None
             compat_retries = 0
             unreachable: Optional[Exception] = None
-            timeout = NODE_TIMEOUT if target.backend_id.startswith(NODE_PREFIX) else UPSTREAM_TIMEOUT
+            timeout = NODE_TIMEOUT if target.backend_id.startswith((NODE_PREFIX, P2P_PREFIX)) else UPSTREAM_TIMEOUT
             while True:
-                http = httpx.AsyncClient(timeout=timeout, transport=transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url), follow_redirects=False)
+                http = httpx.AsyncClient(timeout=timeout, transport=p2p.transport_for(target.base_url) or transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url), follow_redirects=False)
                 try:
                     upstream_req = http.build_request("POST", url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
                     upstream = await http.send(upstream_req, stream=True)

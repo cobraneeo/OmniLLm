@@ -417,6 +417,31 @@ class NodeSettings(BaseModel):
     same_model: bool = False
 
 
+class P2PSettings(BaseModel):
+    """The P2P network (``backend.gateway.p2p``): in it, this machine lends its local model and can use the others'."""
+
+    enabled: bool = False
+    #: It got in once: its identity is known there and no invitation is needed.
+    joined: bool = False
+    server: str = Field(default="https://p2p.cbrian.es", max_length=300)
+    #: How the members see this machine; empty = its name.
+    name: str = Field(default="", max_length=60)
+    #: Requests of members it serves at a time.
+    share_slots: int = Field(default=1, ge=1, le=64)
+    #: ``omnillm`` only goes to members running the same model as this machine.
+    same_model: bool = False
+
+    @field_validator("server")
+    @classmethod
+    def _check_server(cls, v: str) -> str:
+        from backend.gateway.privacy import is_private_url
+
+        clean = (v or "").strip().rstrip("/")
+        if not clean.startswith("https://") and not (clean.startswith("http://") and is_private_url(clean)):
+            raise ValueError("La dirección del servidor de la red debe empezar por https://")
+        return clean
+
+
 class GatewayState(BaseModel):
     """Everything the gateway persists (``gateway.json``), secrets excluded."""
 
@@ -427,6 +452,7 @@ class GatewayState(BaseModel):
     routes: list[GatewayRoute] = Field(default_factory=list)
     nodes: list[GatewayNode] = Field(default_factory=list)
     node_settings: NodeSettings = Field(default_factory=NodeSettings)
+    p2p: P2PSettings = Field(default_factory=P2PSettings)
     usage: UsageSettings = Field(default_factory=UsageSettings)
 
 
