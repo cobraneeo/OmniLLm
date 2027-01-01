@@ -11,6 +11,7 @@ from backend.engines.strata import StrataAdapter
 from backend.engines.vllm import VllmAdapter
 from backend.models import AppSettings, LocalModel, ModelFolder
 from backend.services.model_probe import ModelProbeService
+from backend.services.model_scanner import scan_local_models
 
 
 def write_test_gguf(
@@ -337,3 +338,26 @@ def test_probe_service_cloud_offloaded_incomplete_shards_and_not_installed(monke
     assert resp_uninstalled.engine_installed is False
     assert resp_uninstalled.compatible_models == []
     assert all(r.status == "engine_not_installed" for r in resp_uninstalled.rejected_models)
+
+
+def test_strata_probe_takes_a_pair_whose_second_shard_has_another_name(monkeypatch, tmp_path: Path):
+    """Unsloth Qwen4: `X-IQ4_XS-00001-of-00002` goes with `X-Q4_K_XL-00002-of-00002` (the PLE table)."""
+    shard1 = tmp_path / "Qwen4-UD-IQ4_XS-00001-of-00002.gguf"
+    write_test_gguf(shard1)
+    (tmp_path / "Qwen4-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"GGUF")
+    settings = AppSettings(engine_paths={"strata": str(_touch_exe(tmp_path / "strata"))})
+    adapter = StrataAdapter()
+    asked: list[str] = []
+    monkeypatch.setattr(adapter, "probe_model", lambda model, *_: (asked.append(model.path), (True, ""))[1])
+    monkeypatch.setattr("backend.services.model_probe.get_adapter", lambda _engine: adapter)
+
+    service = ModelProbeService()
+    res = service.probe_single(_local_gguf(shard1), "strata", settings, tmp_path)
+    assert res.compatible and asked == [str(shard1)]
+
+
+def test_scan_skips_a_shard_set_without_its_first_file(tmp_path: Path):
+    write_test_gguf(tmp_path / "Qwen4-UD-IQ4_XS-00001-of-00002.gguf")
+    (tmp_path / "Qwen4-UD-Q4_K_XL-00002-of-00002.gguf").write_bytes(b"GGUF")
+    settings = AppSettings(model_folders=[ModelFolder(path=str(tmp_path), label="Test")])
+    assert [m.name for m in scan_local_models(settings, include_ollama=False)] == ["Qwen4-UD-IQ4_XS"]

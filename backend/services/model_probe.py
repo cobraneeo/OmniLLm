@@ -258,7 +258,9 @@ class ModelProbeService:
                     )
 
                 shard_err = _sharded_gguf_issue(p)
-                if shard_err:
+                # Strata checks its own file sets: Unsloth's Qwen4 pairs name the PLE second shard with another
+                # quantization, so "same stem" would report it missing. Its plan and scan refuse a partial set.
+                if shard_err and (engine != "strata" or "iCloud" in shard_err):
                     status = "cloud_offloaded" if "iCloud" in shard_err else "incompatible"
                     return (
                         ModelCompatibilityResult(

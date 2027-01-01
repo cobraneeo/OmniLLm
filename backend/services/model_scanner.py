@@ -360,6 +360,8 @@ def scan_local_models(settings: AppSettings, include_ollama: bool = True) -> lis
         # Emit grouped sharded GGUFs
         for (cur_dir, stem), entries in gguf_shards.items():
             entries.sort(key=lambda item: item[0])
+            if entries[0][0] != 1:
+                continue  # no first shard: nothing to load (e.g. a PLE second file named with another quantization)
             first_path = entries[0][2]
             if not is_cloud_offloaded(first_path):
                 header = inspect_gguf_header(first_path)
