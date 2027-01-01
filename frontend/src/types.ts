@@ -421,6 +421,59 @@ export interface GatewayBackend {
   enabled: boolean
 }
 
+/** How requests are shared with the other OmniLLm of the network (`backend/gateway/nodes.py`). */
+export interface GatewayNodeSettings {
+  enabled: boolean
+  mode: 'equilibrado' | 'primario'
+  /** `local` (this machine) or a node's id. */
+  primary: string
+  /** Requests this machine takes at a time; null = its engine's. */
+  local_slots: number | null
+  same_model: boolean
+}
+
+export interface GatewayNodeDraft {
+  id: string
+  name: string
+  base_url: string
+  api_key: string
+  slots: number | null
+  enabled: boolean
+  /** Left out: the saved certificate stays. */
+  ca_pem?: string
+}
+
+export interface GatewayNodeView extends GatewayNodeDraft {
+  pinned: boolean
+  online: boolean
+  error: string
+  model: string
+  different_model: boolean
+  context_window: number | null
+  version: string
+  legacy: boolean
+  latency_ms: number
+  active: number
+  total_slots: number
+  served: number
+}
+
+export interface GatewayNodesView {
+  settings: GatewayNodeSettings
+  local: { running: boolean; model: string; active: number; total_slots: number; served: number }
+  nodes: GatewayNodeView[]
+}
+
+/** An OmniLLm router or a Plataforma that answered on the local network. */
+export interface GatewayNodeFound {
+  kind: 'omnillm' | 'plataforma'
+  host: string
+  name: string
+  base_url: string
+  fingerprint: string
+  added: boolean
+}
+
 export type GatewayRouteKind = 'fusion' | 'fallback'
 export type GatewayFusionMode = 'revision' | 'sintesis'
 

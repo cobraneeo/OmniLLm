@@ -60,6 +60,9 @@ class GatewayServer:
             await self.stop()
             return
         self.listening = config.model_copy()
+        nodes = getattr(self.app.state, "nodes", None)
+        if nodes is not None:
+            await nodes.start()  # keep asking the other OmniLLm how busy they are
         logger.info("gateway listening on http://%s:%d", config.host, config.port)
 
     @staticmethod
@@ -74,6 +77,9 @@ class GatewayServer:
     async def stop(self) -> None:
         server, task = self._server, self._task
         self._server, self._task, self.listening = None, None, None
+        nodes = getattr(self.app.state, "nodes", None)
+        if nodes is not None:
+            await nodes.stop()
         if server is not None:
             server.should_exit = True
         if task is not None:

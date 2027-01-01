@@ -121,6 +121,45 @@ Cada ruta lleva entre 2 y 8 modelos, y una ruta no puede contener otra.
   `directo`, `aprobado`, `corregido`, `herramientas` o `sin-revision`).
 - Los ids de backend `fusion` y `fallback` están reservados.
 
+## Nodos: repartir las peticiones entre varios OmniLLm
+
+Si hay OmniLLm en más de un equipo de la red local, este router puede repartir el trabajo entre todos. Los clientes no
+notan nada: siguen pidiendo `omnillm` a este router, con su misma clave. Se gestiona en la tarjeta «Nodos» de la página
+Router, que al abrirse busca otros OmniLLm (puerto 7870) y Plataformas (7443) en las redes /24 de este equipo.
+
+**Añadir un nodo.** Encontrarlo no basta: hace falta una clave creada en él (`omk_…` en Router → Agentes y aplicaciones, o `plk_…` de una
+cuenta de tipo agente si es una Plataforma). El otro router debe estar activo y escuchar en la red local. De una Plataforma
+se guarda además su certificado: compara la huella con la de `plataforma red`. Si cambia, hay que volver a guardarlo.
+
+| Qué se pide | Quién puede atenderlo |
+|---|---|
+| `omnillm` (y sus alias) | Cualquier nodo con un motor en marcha; con «Solo nodos con el mismo modelo», solo esos |
+| `<modelo>` | Este equipo y los nodos que tengan ese modelo; si ninguno, los backends que lo declaren |
+| `local/<modelo>`, `<backend>/<modelo>`, `fallback/…`, `fusion/…` | Como siempre: no se reparten |
+
+**Quién atiende cada petición:**
+
+- **Equilibrado** (por defecto): el menos ocupado en proporción a sus huecos; el primario desempata. Con tres peticiones a la
+  vez, dos van al primario y una al otro. Una conversación vuelve al nodo que ya la ha leído mientras tenga un hueco libre:
+  releer un prompt largo suele costar más que lo que se gana al repartir.
+- **Primario primero:** todo al primario hasta que no le quedan huecos; lo demás, a los otros.
+- **Huecos:** las peticiones en paralelo con que se lanzó el motor de cada nodo, o lo que se ponga a mano. Un equipo más
+  potente debe tener más.
+- **Ocupación:** la que cada nodo informa cada 3 s (`GET /v1/omnillm/node`), con el uso que le den otros, más lo enviado
+  desde entonces. Solo cuenta lo que pasa por los routers. Un OmniLLm anterior a esta función también sirve, pero de él
+  solo se cuenta lo que le manda este equipo.
+- Un nodo cuya ventana de contexto es menor que la petición se salta si hay otro donde cabe.
+
+**Si un nodo falla** antes de empezar a responder (apagado, 401, 429, 5xx…), atiende el siguiente; un corte a mitad de
+respuesta no se reintenta. Queda en el registro como `·nodo:fallido`. La cabecera `X-OmniLLm-Backend` dice quién
+respondió: `local` o `nodo:<id>`.
+
+**Sin bucles:** lo que se manda a un nodo lleva `X-OmniLLm-Reenviada`, y quien lo recibe lo atiende con su motor. Así dos
+equipos pueden tenerse como nodo el uno al otro.
+
+**NDA:** un nodo tiene que estar en una dirección privada, y una petición confidencial solo va a los que declaran privado su
+modelo. Entre dos OmniLLm sueltos viaja sin cifrar por la red local, como con cualquier backend `http://`.
+
 ## Backends: privados y públicos
 
 Cada backend es **privado** (un servidor bajo tu control: este equipo, tu LAN, tu empresa) o **público** (una API

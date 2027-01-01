@@ -35,6 +35,10 @@ import {
   GatewayConfig,
   GatewayContextSettings,
   GatewayContextTest,
+  GatewayNodeDraft,
+  GatewayNodeFound,
+  GatewayNodeSettings,
+  GatewayNodesView,
   GatewayRecentEntry,
   GatewayRoute,
   GatewayRouteView,
@@ -274,6 +278,16 @@ export const api = {
     request<GatewayBackend>(`/api/gateway/backends/${encodeURIComponent(b.id)}`, { method: 'PUT', body: JSON.stringify(b) }),
   deleteGatewayBackend: (id: string) =>
     request<{ deleted: boolean }>(`/api/gateway/backends/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getGatewayNodes: () => request<GatewayNodesView>('/api/gateway/nodes'),
+  setGatewayNodeSettings: (s: GatewayNodeSettings) =>
+    request<GatewayNodesView>('/api/gateway/nodes-settings', { method: 'PUT', body: JSON.stringify(s) }),
+  discoverGatewayNodes: () => request<GatewayNodeFound[]>('/api/gateway/nodes-discover', { method: 'POST' }),
+  getGatewayNodeCertificate: (base_url: string) =>
+    request<{ ca_pem: string; fingerprint: string }>('/api/gateway/nodes-certificate', { method: 'POST', body: JSON.stringify({ base_url }) }),
+  saveGatewayNode: (n: GatewayNodeDraft) =>
+    request<GatewayNodesView>(`/api/gateway/nodes/${encodeURIComponent(n.id)}`, { method: 'PUT', body: JSON.stringify(n) }),
+  deleteGatewayNode: (id: string) =>
+    request<GatewayNodesView>(`/api/gateway/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getGatewayRoutes: () => request<GatewayRouteView[]>('/api/gateway/routes'),
   saveGatewayRoute: (r: GatewayRoute) =>
     request<GatewayRouteView>(`/api/gateway/routes/${encodeURIComponent(r.id)}`, { method: 'PUT', body: JSON.stringify(r) }),

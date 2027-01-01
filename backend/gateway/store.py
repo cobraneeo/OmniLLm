@@ -23,8 +23,10 @@ from backend.gateway.models import (
     GatewayBackend,
     GatewayClient,
     GatewayConfig,
+    GatewayNode,
     GatewayRoute,
     GatewayState,
+    NodeSettings,
 )
 from backend.gateway.usage import Tariff, UsageSettings
 from micro_harness.secrets import SecretStore, is_masked_or_empty, mask_secret, write_private_text
@@ -69,11 +71,13 @@ class GatewayStore:
             return GatewayState()
         for b in state.backends:
             b.api_key = self._secrets.get_secret(self._secret_key(b.id))
+        for n in state.nodes:
+            n.api_key = self._secrets.get_secret(self._node_secret_key(n.id))
         return state
 
     def _save(self) -> None:
         on_disk = self._state.model_copy(deep=True)
-        for b in on_disk.backends:
+        for b in [*on_disk.backends, *on_disk.nodes]:
             b.api_key = ""
         write_private_text(self.path, on_disk.model_dump_json(indent=2) + "\n")
 
@@ -188,6 +192,63 @@ class GatewayStore:
             if len(self._state.backends) == before:
                 return False
             self._secrets.delete_secret(self._secret_key(backend_id))
+            self._save()
+            return True
+
+    # ── nodes (other OmniLLm routers) ────────────────────────────────────
+    @staticmethod
+    def _node_secret_key(node_id: str) -> str:
+        return f"gateway_node_{node_id}"
+
+    def get_node_settings(self) -> NodeSettings:
+        with self._lock:
+            return self._state.node_settings.model_copy()
+
+    def set_node_settings(self, settings: NodeSettings) -> NodeSettings:
+        with self._lock:
+            self._state.node_settings = settings.model_copy()
+            self._save()
+            return self.get_node_settings()
+
+    def list_nodes(self, *, mask: bool = False) -> list[GatewayNode]:
+        with self._lock:
+            out = [n.model_copy() for n in self._state.nodes]
+        if mask:
+            for n in out:
+                n.api_key = mask_secret(n.api_key)
+        return out
+
+    def get_node(self, node_id: str) -> Optional[GatewayNode]:
+        return next((n for n in self.list_nodes() if n.id == node_id), None)
+
+    def upsert_node(self, node: GatewayNode) -> GatewayNode:
+        """Create or replace a node, in its place. A masked or empty key keeps the one typed for that same server."""
+        with self._lock:
+            existing = self.get_node(node.id)
+            incoming = node.model_copy()
+            incoming.api_key = incoming.api_key.strip()
+            if is_masked_or_empty(incoming.api_key):
+                keep = existing is not None and may_keep_secret(existing.base_url, incoming.base_url)
+                incoming.api_key = existing.api_key if keep else ""
+            if incoming.api_key:
+                self._secrets.set_secret(self._node_secret_key(incoming.id), incoming.api_key)
+            else:
+                self._secrets.delete_secret(self._node_secret_key(incoming.id))
+            if existing:
+                self._state.nodes = [incoming if n.id == incoming.id else n for n in self._state.nodes]
+            else:
+                self._state.nodes.append(incoming)
+            self._save()
+            return incoming.model_copy()
+
+    def delete_node(self, node_id: str) -> bool:
+        with self._lock:
+            if self.get_node(node_id) is None:
+                return False
+            self._state.nodes = [n for n in self._state.nodes if n.id != node_id]
+            if self._state.node_settings.primary == node_id:
+                self._state.node_settings.primary = LOCAL_BACKEND_ID
+            self._secrets.delete_secret(self._node_secret_key(node_id))
             self._save()
             return True
 

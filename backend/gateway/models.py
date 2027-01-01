@@ -27,6 +27,8 @@ ApiFormat = Literal["openai", "anthropic"]
 
 #: Id of the built-in backend that points at the engine OmniLLm is running.
 LOCAL_BACKEND_ID = "local"
+#: ``backend_id`` of a request served by another OmniLLm (``backend.gateway.nodes``): ``nodo:<id>``.
+NODE_PREFIX = "nodo:"
 #: Model names that mean "whatever the local engine is serving".
 ACTIVE_MODEL_ALIASES = frozenset({"", "omnillm", "default", "activo", "active"})
 #: Virtual model families of composite routes (``backend.gateway.composite``): ``fusion/<id>``, ``fallback/<id>``.
@@ -367,6 +369,54 @@ SAME_ENGINE_MESSAGE = (
 )
 
 
+#: How the requests are shared among the nodes: the least busy one, or the primary while it has a free place.
+NodeMode = Literal["equilibrado", "primario"]
+
+
+class GatewayNode(BaseModel):
+    """Another OmniLLm on the local network that serves part of this router's requests (``backend.gateway.nodes``).
+
+    ``base_url`` is its router's (``http://192.168.1.20:7870/v1``) or its Plataforma's (``https://…:7443/v1``);
+    ``api_key``, one of its keys (``omk_``/``plk_``), lives in the secret store."""
+
+    id: str
+    name: str = ""
+    base_url: str
+    api_key: str = ""
+    #: The certificate it must show (PEM), for a Plataforma's self-signed one. Empty: the system's rules.
+    ca_pem: str = Field(default="", max_length=20_000)
+    #: Requests it takes at a time; None = what it says.
+    slots: Optional[int] = Field(default=None, ge=1, le=256)
+    enabled: bool = True
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, v: str) -> str:
+        clean = validate_id(v)
+        if clean == LOCAL_BACKEND_ID:
+            raise ValueError(f"'{LOCAL_BACKEND_ID}' es este equipo.")
+        return clean
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        clean = (v or "").strip().rstrip("/")
+        if not clean.startswith(("http://", "https://")):
+            raise ValueError("La dirección del nodo debe empezar por http:// o https://")
+        return clean if clean.endswith("/v1") else f"{clean}/v1"
+
+
+class NodeSettings(BaseModel):
+    enabled: bool = True
+    mode: NodeMode = "equilibrado"
+    #: Who goes first: ``local`` (this machine) or a node's id. When balancing it only breaks ties.
+    primary: str = LOCAL_BACKEND_ID
+    #: Requests this machine takes at a time; None = the parallel ones its engine was launched with.
+    local_slots: Optional[int] = Field(default=None, ge=1, le=256)
+    #: ``omnillm`` only goes to nodes running the same model as this machine.
+    same_model: bool = False
+
+
 class GatewayState(BaseModel):
     """Everything the gateway persists (``gateway.json``), secrets excluded."""
 
@@ -375,6 +425,8 @@ class GatewayState(BaseModel):
     backends: list[GatewayBackend] = Field(default_factory=list)
     clients: list[GatewayClient] = Field(default_factory=list)
     routes: list[GatewayRoute] = Field(default_factory=list)
+    nodes: list[GatewayNode] = Field(default_factory=list)
+    node_settings: NodeSettings = Field(default_factory=NodeSettings)
     usage: UsageSettings = Field(default_factory=UsageSettings)
 
 
@@ -389,6 +441,8 @@ class ActiveEngine(BaseModel):
     #: The id the engine itself reports on /v1/models. ``model`` is OmniLLm's label (a preset name, a file name),
     #: which an engine such as Strata may reject as a different model; requests for it are sent with this id.
     served_model: str = ""
+    #: Requests it was launched to serve at a time (None: unknown).
+    parallel: Optional[int] = None
 
 
 class RouteTarget(BaseModel):
@@ -406,6 +460,8 @@ class RouteTarget(BaseModel):
     context_window: Optional[int] = None
     reasoning_content_echo: bool = False
     auth: Optional[Literal["x-api-key", "bearer"]] = None
+    #: A node's pinned certificate (PEM).
+    ca_pem: str = ""
 
 
 class RouteError(Exception):

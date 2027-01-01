@@ -269,7 +269,7 @@ def create_app(
         window = st.config.max_context if st.config else None
         return ActiveEngine(
             base_url=info.base_url, model=info.model, api_key=info.api_key, engine=info.engine, context_window=window,
-            served_model=served_model_id(info, st),
+            served_model=served_model_id(info, st), parallel=st.config.parallel if st.config else None,
         )
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)

@@ -33,6 +33,7 @@ from backend.gateway.limits import RETRY_AFTER_S, AccountSlots
 from backend.gateway.models import (
     LOCAL_BACKEND_ID,
     MAX_MODEL_CHARS,
+    NODE_PREFIX,
     PROJECT_ID_RE,
     ActiveEngine,
     ApiFormat,
@@ -42,6 +43,7 @@ from backend.gateway.models import (
     same_engine_endpoint,
     validate_id,
 )
+from backend.gateway.nodes import FORWARDED_HEADER, NODE_FAILED_ROLE, NodePool, pinned_transport
 from backend.gateway.privacy import direct_transport, is_private_url
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
@@ -66,6 +68,8 @@ logger = logging.getLogger("omnillm.gateway")
 
 MAX_BODY_BYTES = 32 * 1024 * 1024
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+#: A node that is switched off must not hold the request for as long as another backend may take to connect.
+NODE_TIMEOUT = httpx.Timeout(connect=3.0, read=600.0, write=60.0, pool=10.0)
 PROXIED_PATHS = ("chat/completions", "completions", "embeddings")
 
 #: The Plataforma's gateway in front of the router (service mode): its token, and the account it authenticated with
@@ -461,6 +465,8 @@ def create_gateway_app(
     app.state.recent = recent
     slots = AccountSlots()
     app.state.usage = usage
+    nodes = NodePool(store, active_engine, transport=transport)
+    app.state.nodes = nodes
     # Remembered OpenAI Chat Completions parameter quirks per (backend_id, upstream_model).
     compat_quirks: dict[tuple[str, str], set[str]] = {}
 
@@ -596,6 +602,14 @@ def create_gateway_app(
         # doesn't add it too). "*" = any project the client names.
         return {"object": "omnillm.client", "id": client.id, "nda": bool(client.nda), "context_projects": projects}
 
+    @app.get("/v1/omnillm/node")
+    async def node_status(request: Request) -> Any:
+        """What another OmniLLm that shares its requests with this one needs: the model and how busy it is."""
+        client = authenticate(request)
+        if isinstance(client, JSONResponse):
+            return client
+        return nodes.own_status()
+
     @app.get("/v1/models")
     async def models(request: Request) -> Any:
         client = authenticate(request)
@@ -604,6 +618,9 @@ def create_gateway_app(
         _, confidential = await request_scope(request, client)  # an NDA project: only the private models are offered
         entries = list_models(confidential=confidential, backends=store.list_backends(), engine=active_engine(),
                               routes=store.list_routes())
+        if FORWARDED_HEADER not in request.headers and not any(e.id == "omnillm" for e in entries):
+            shared = await nodes.model_entry(confidential=confidential)
+            entries = [shared, *entries] if shared else entries
         return {
             "object": "list",
             "data": [
@@ -658,8 +675,12 @@ def create_gateway_app(
         except Exception as exc:  # noqa: BLE001 - a request this backend can't take: one failed draft
             return fusion.Draft(target.public_model, error=f"petición no traducible: {exc}"), 400, None, body, None
         try:
-            async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport or direct_transport(target.base_url), follow_redirects=False) as http:
-                r = await http.post(url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
+            with nodes.using(target.backend_id):
+                async with httpx.AsyncClient(
+                    timeout=UPSTREAM_TIMEOUT, follow_redirects=False,
+                    transport=transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url),
+                ) as http:
+                    r = await http.post(url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
         except httpx.HTTPError as exc:
             return fusion.Draft(target.public_model, error=f"backend inalcanzable: {type(exc).__name__}"), 502, None, upstream_body, None
         content = r.content if r.status_code < 400 else without_key(target, r.content)
@@ -747,10 +768,16 @@ def create_gateway_app(
         candidates: list[RouteTarget] = []     # fallback: in order; otherwise just the target
         panel_targets: list[RouteTarget] = []  # fusion
         unresolved: list[str] = []             # members that can't be routed now (engine down, model gone…)
+        shared = False                         # several OmniLLm nodes could serve it
         try:
             if spec is None:
-                target = resolve_route(model, confidential=confidential, backends=backends, engine=engine)
-                candidates = [target]
+                if FORWARDED_HEADER not in request.headers:  # a node that already shared it out sent it here
+                    candidates = await nodes.plan(model, confidential=confidential, engine=engine, inbound=inbound,
+                                                  body=body, client_id=client.id)
+                shared = bool(candidates)
+                if not shared:
+                    candidates = [resolve_route(model, confidential=confidential, backends=backends, engine=engine)]
+                target = candidates[0]
             else:
                 if spec.kind == "fusion" and (inbound != "openai" or path != "chat/completions"):
                     raise RouteError(400, "unsupported_endpoint", "El modo fusion solo está disponible en /v1/chat/completions.")
@@ -778,7 +805,19 @@ def create_gateway_app(
         except RouteError as exc:
             record(client, None, model, confidential, exc.status, t0, inbound, project=project)
             return fail(inbound, exc.status, exc.code, exc.message)
+        # Its place in whoever serves it, from now (the next request sees it taken) until the answer ends.
+        lease = nodes.lease()
+        release_account = getattr(request.state, "release_slot", None)
+
+        def release_all() -> None:
+            lease.release()
+            if release_account is not None:
+                release_account()
+
+        request.state.release_slot = release_all
         if spec is None:
+            lease.move(target.backend_id)
+            asked = body  # as the client sent it: what tells its conversation from others
             ledger_model, role = model, ""
         elif spec.kind == "fusion":
             ledger_model, role = spec.synthesizer, fusion.SYNTH_ROLE
@@ -914,6 +953,8 @@ def create_gateway_app(
 
         stream = bool(body.get("stream"))
         fallback = spec is not None and spec.kind == "fallback"
+        retry = fallback or shared
+        failed_role = NODE_FAILED_ROLE if shared else composite.FALLBACK_FAILED_ROLE
         skipped: list[str] = list(unresolved)
 
         def prepare(target: RouteTarget) -> tuple[str, dict[str, str], dict[str, Any], Optional[dict[str, str]]]:
@@ -995,6 +1036,7 @@ def create_gateway_app(
             last = i == len(candidates) - 1
             if i:
                 t0 = time.perf_counter()
+            lease.move(target.backend_id)
             if fallback:
                 ledger_model = target.public_model
             try:
@@ -1002,7 +1044,7 @@ def create_gateway_app(
             except RouteError as exc:
                 if not last:
                     record(client, target, ledger_model, confidential, exc.status, t0, inbound, ctx_note,
-                           project=project, role=composite.FALLBACK_FAILED_ROLE)
+                           project=project, role=failed_role)
                     skipped.append(target.public_model)
                     continue
                 record(client, target, ledger_model, confidential, exc.status, t0, inbound, ctx_note, project=project, role=role)
@@ -1010,8 +1052,9 @@ def create_gateway_app(
             prefetched_content = None
             compat_retries = 0
             unreachable: Optional[Exception] = None
+            timeout = NODE_TIMEOUT if target.backend_id.startswith(NODE_PREFIX) else UPSTREAM_TIMEOUT
             while True:
-                http = httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, transport=transport or direct_transport(target.base_url), follow_redirects=False)
+                http = httpx.AsyncClient(timeout=timeout, transport=transport or pinned_transport(target.ca_pem) or direct_transport(target.base_url), follow_redirects=False)
                 try:
                     upstream_req = http.build_request("POST", url, content=json.dumps(upstream_body).encode("utf-8"), headers=headers)
                     upstream = await http.send(upstream_req, stream=True)
@@ -1052,27 +1095,32 @@ def create_gateway_app(
                     prefetched_content = err_bytes
                 break
             if unreachable is not None:
-                if fallback and not last:
+                nodes.failed(target.backend_id)
+                if retry and not last:
                     record(client, target, ledger_model, confidential, 502, t0, inbound, ctx_note,
-                           project=project, role=composite.FALLBACK_FAILED_ROLE)
-                    logger.warning("gateway fallback: %r inalcanzable (%s)", target.public_model, type(unreachable).__name__)
+                           project=project, role=failed_role)
+                    logger.warning("gateway %s: %r inalcanzable (%s)", "nodos" if shared else "fallback",
+                                   target.backend_id if shared else target.public_model, type(unreachable).__name__)
                     skipped.append(target.public_model)
                     continue
                 record(client, target, ledger_model, confidential, 502, t0, inbound, ctx_note, project=project, role=role)
                 return failed_with_headers(
                     target, 502, "upstream_unreachable", f"No se pudo contactar con el backend '{target.backend_name}': {type(unreachable).__name__}."
                 )
-            if fallback and not last and upstream.status_code in composite.RETRY_STATUSES:
+            if retry and not last and upstream.status_code in composite.RETRY_STATUSES:
                 if prefetched_content is None:
                     await upstream.aclose()
                     await http.aclose()
                 record(client, target, ledger_model, confidential, upstream.status_code, t0, inbound, ctx_note,
-                       project=project, role=composite.FALLBACK_FAILED_ROLE)
-                logger.warning("gateway fallback: %r respondió %s", target.public_model, upstream.status_code)
+                       project=project, role=failed_role)
+                logger.warning("gateway %s: %r respondió %s", "nodos" if shared else "fallback",
+                               target.backend_id if shared else target.public_model, upstream.status_code)
                 skipped.append(target.public_model)
                 continue
             break
         route_headers.update(fallback_headers(target))
+        if shared and upstream.status_code < 400:
+            nodes.answered(target.backend_id, client.id, asked)
         outbound: ApiFormat = target.api_format
         connection_id = f"{target.backend_id}:{client.id}"
 

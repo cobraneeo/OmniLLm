@@ -9,6 +9,7 @@ import datetime as dt
 import ipaddress
 
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
@@ -17,6 +18,7 @@ from pydantic import BaseModel
 from backend.gateway.ck_client import CLIENT_NAME, ContextEngineError
 from backend.gateway.ck_env import MANAGED_MESSAGE, ContextManagedExternally
 from backend.gateway.models import (
+    LOCAL_BACKEND_ID,
     PRIVATE_ENGINE_MESSAGE,
     SERVER_CHANGED_MESSAGE,
     may_keep_secret,
@@ -27,10 +29,13 @@ from backend.gateway.models import (
     ROUTE_KINDS,
     GatewayBackend,
     GatewayConfig,
+    GatewayNode,
     GatewayRoute,
+    NodeSettings,
     RouteError,
     same_engine_endpoint,
 )
+from backend.gateway.node_discovery import discover, fetch_certificate, fingerprint
 from backend.gateway.routing import resolve_route, route_privacy
 from backend.gateway.self_hosts import own_ips
 from backend.gateway.server import GatewayServer
@@ -65,6 +70,10 @@ class ContextUpdate(BaseModel):
     #: None or masked = keep the stored token; "" = delete it.
     normal_token: Optional[str] = None
     confidential_token: Optional[str] = None
+
+
+class NodeCertificate(BaseModel):
+    base_url: str
 
 
 class ContextTest(BaseModel):
@@ -265,6 +274,66 @@ def create_gateway_router(
         if not store.delete_backend(backend_id):
             raise HTTPException(404, "Backend no encontrado.")
         return {"deleted": True}
+
+    # ── nodes (other OmniLLm on the local network) ───────────────────────
+    @router.get("/nodes")
+    async def get_nodes() -> dict[str, Any]:
+        return await server.app.state.nodes.view()
+
+    @router.put("/nodes-settings")
+    async def put_node_settings(settings: NodeSettings) -> dict[str, Any]:
+        if settings.primary != LOCAL_BACKEND_ID and store.get_node(settings.primary) is None:
+            raise HTTPException(400, f"No hay ningún nodo «{settings.primary}» que poner como primario.")
+        store.set_node_settings(settings)
+        return await server.app.state.nodes.view()
+
+    @router.post("/nodes-discover")
+    async def discover_nodes() -> list[dict[str, Any]]:
+        """OmniLLm routers that answer on the local network, and whether each one is already a node."""
+        known = [n.base_url for n in store.list_nodes()]
+        own_port = (server.listening or store.get_config()).port
+        return [{**f, "added": any(same_engine_endpoint(f["base_url"], k) for k in known)}
+                for f in await discover(own_port)]
+
+    @router.post("/nodes-certificate")
+    async def node_certificate(body: NodeCertificate) -> dict[str, str]:
+        """The certificate of the Plataforma at ``base_url`` and its fingerprint, for the user to compare."""
+        host = url_host(body.base_url)
+        if not body.base_url.startswith("https://") or not is_private_url(body.base_url):
+            raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=host or body.base_url))
+        pem = await fetch_certificate(host, urlsplit(body.base_url).port or 443)
+        if not pem:
+            raise HTTPException(502, "En esa dirección no responde una Plataforma con su certificado.")
+        return {"ca_pem": pem, "fingerprint": fingerprint(pem)}
+
+    @router.put("/nodes/{node_id}")
+    async def put_node(node_id: str, node: GatewayNode) -> dict[str, Any]:
+        if node.id != node_id.strip().lower():
+            raise HTTPException(400, "El id de la ruta y el del cuerpo no coinciden.")
+        if not is_private_url(node.base_url):
+            raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=url_host(node.base_url) or node.base_url))
+        previous = store.get_node(node.id)
+        moved = previous is not None and not may_keep_secret(previous.base_url, node.base_url)
+        if moved and is_masked_or_empty(node.api_key):
+            raise HTTPException(400, SERVER_CHANGED_MESSAGE.format(what=node.name or node.id))
+        if previous is not None and not moved and "ca_pem" not in node.model_fields_set:
+            node = node.model_copy(update={"ca_pem": previous.ca_pem})
+        if node.ca_pem:
+            try:
+                fingerprint(node.ca_pem)
+            except ValueError as exc:
+                raise HTTPException(400, "El certificado del nodo no es válido (PEM).") from exc
+        store.upsert_node(node)
+        pool = server.app.state.nodes
+        pool.forget(node.id)
+        return await pool.view()
+
+    @router.delete("/nodes/{node_id}")
+    async def delete_node(node_id: str) -> dict[str, Any]:
+        if not store.delete_node(node_id):
+            raise HTTPException(404, "Nodo no encontrado.")
+        server.app.state.nodes.forget(node_id)
+        return await server.app.state.nodes.view()
 
     # ── composite routes (fusion, fallback) ──────────────────────────────
     def route_view(route: GatewayRoute) -> dict[str, Any]:
