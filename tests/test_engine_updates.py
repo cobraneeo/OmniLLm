@@ -191,8 +191,165 @@ def test_check_updates_windows_github_and_linux_pypi(monkeypatch, tmp_path: Path
     vllm_upd = svc.check_updates("vllm")[0]
     assert vllm_upd.update_available is True
     assert vllm_upd.latest_version == "0.36.0"
-    assert vllm_upd.method == "pip_upgrade"
-    assert vllm_upd.can_update is True
+    assert vllm_upd.method == "manual"
+    assert vllm_upd.can_update is False
+    assert vllm_upd.command_preview == ""
+
+
+def test_vllm_update_preview_only_offers_locked_version(monkeypatch, tmp_path: Path):
+    vllm_dir = tmp_path / "data" / "engines" / "vllm-venv" / "bin"
+    vllm_dir.mkdir(parents=True)
+    vllm_bin = _touch_exe(vllm_dir / "vllm")
+    _touch_exe(vllm_dir / "pip")
+
+    store = ConfigStore(tmp_path / "data")
+    s = store.get_settings()
+    s.engine_paths = {"vllm": str(vllm_bin)}
+    s.vllm_use_wsl = True
+    s.vllm_wsl_python = "$HOME/.omnillm-vllm/bin/vllm"
+    store.save_settings(s)
+
+    from backend.engines import vllm as vllm_mod
+
+    monkeypatch.setattr(engine_installer, "_fetch_pypi_latest_version", lambda pkg: "0.36.0")
+    svc = EngineInstallerService(store)
+
+    # Installed version older than lock (0.35.0): preview targets lock only, with --require-hashes
+    monkeypatch.setattr(vllm_mod, "run_version_probe", lambda argv, timeout=3.0: "0.34.0")
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "linux")
+    lin_upd = svc.check_updates("vllm")[0]
+    assert lin_upd.update_available is True
+    assert lin_upd.latest_version == "0.35.0"
+    assert lin_upd.can_update is True
+    assert lin_upd.method == "pip_upgrade"
+    assert "--require-hashes" in lin_upd.command_preview
+    assert "--no-deps" in lin_upd.command_preview
+    assert "vllm-requirements.lock" in lin_upd.command_preview
+    assert "--upgrade" not in lin_upd.command_preview
+
+    # Windows WSL with older version than lock
+    from backend.models import EngineStatus
+
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "windows")
+    monkeypatch.setattr(
+        vllm_mod.VllmAdapter,
+        "detect",
+        lambda self, settings: EngineStatus(
+            id="vllm",
+            name="vLLM",
+            installed=True,
+            version="0.34.0",
+            wsl_enabled=True,
+            binary_path="wsl:$HOME/.omnillm-vllm/bin/vllm",
+            capability=self.capability,
+        ),
+    )
+    win_upd = svc.check_updates("vllm")[0]
+    assert win_upd.update_available is True
+    assert win_upd.latest_version == "0.35.0"
+    assert win_upd.can_update is True
+    assert win_upd.method == "wsl_pip_upgrade"
+    assert "--require-hashes" in win_upd.command_preview
+    assert "--no-deps" in win_upd.command_preview
+    assert "vllm-requirements.lock" in win_upd.command_preview
+    assert "--upgrade" not in win_upd.command_preview
+
+    # Installed version already equals lock (0.35.0): must NOT offer update to unlocked 0.36.0
+    monkeypatch.setattr(
+        vllm_mod.VllmAdapter,
+        "detect",
+        lambda self, settings: EngineStatus(
+            id="vllm",
+            name="vLLM",
+            installed=True,
+            version="0.35.0",
+            wsl_enabled=True,
+            binary_path="wsl:$HOME/.omnillm-vllm/bin/vllm",
+            capability=self.capability,
+        ),
+    )
+    win_locked = svc.check_updates("vllm")[0]
+    assert win_locked.can_update is False
+    assert win_locked.command_preview == ""
+
+    monkeypatch.undo()
+    monkeypatch.setattr(engine_installer, "_fetch_pypi_latest_version", lambda pkg: "0.36.0")
+    monkeypatch.setattr(vllm_mod, "run_version_probe", lambda argv, timeout=3.0: "0.35.0")
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "linux")
+    lin_locked = svc.check_updates("vllm")[0]
+    assert lin_locked.can_update is False
+    assert lin_locked.command_preview == ""
+
+
+def test_vllm_start_update_local_and_wsl_use_require_hashes_lock(monkeypatch, tmp_path: Path):
+    vllm_dir = tmp_path / "data" / "engines" / "vllm-venv" / "bin"
+    vllm_dir.mkdir(parents=True)
+    vllm_bin = _touch_exe(vllm_dir / "vllm")
+    pip_bin = _touch_exe(vllm_dir / "pip")
+
+    store = ConfigStore(tmp_path / "data")
+    s = store.get_settings()
+    s.engine_paths = {"vllm": str(vllm_bin)}
+    s.vllm_use_wsl = True
+    s.vllm_wsl_python = "$HOME/.omnillm-vllm/bin/vllm"
+    store.save_settings(s)
+
+    from backend.engines import vllm as vllm_mod
+
+    monkeypatch.setattr(engine_installer, "_fetch_pypi_latest_version", lambda pkg: "0.36.0")
+    svc = EngineInstallerService(store)
+
+    ran_cmds: list[list[str]] = []
+
+    def fake_run_sub(job_id: str, argv: list[str], cwd=None) -> int:
+        ran_cmds.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(svc, "_run_subprocess", fake_run_sub)
+
+    # Local Linux venv update
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "linux")
+    monkeypatch.setattr(vllm_mod, "run_version_probe", lambda argv, timeout=3.0: "0.34.0")
+    svc.check_updates("vllm")
+    job_lin = svc.start_update("vllm")
+    done_lin = _wait_job(svc, job_lin.id)
+    assert done_lin is not None and done_lin.status == "completed"
+    assert len(ran_cmds) == 1
+    assert ran_cmds[0][0] == str(pip_bin)
+    assert "--require-hashes" in ran_cmds[0]
+    assert "--no-deps" in ran_cmds[0]
+    assert any("vllm-requirements.lock" in arg for arg in ran_cmds[0])
+    assert "--upgrade" not in ran_cmds[0]
+
+    # Windows WSL update
+    from backend.models import EngineStatus
+
+    ran_cmds.clear()
+    monkeypatch.setattr(engine_installer, "platform_key", lambda: "windows")
+    monkeypatch.setattr(
+        vllm_mod.VllmAdapter,
+        "detect",
+        lambda self, settings: EngineStatus(
+            id="vllm",
+            name="vLLM",
+            installed=True,
+            version="0.34.0",
+            wsl_enabled=True,
+            binary_path="wsl:$HOME/.omnillm-vllm/bin/vllm",
+            capability=self.capability,
+        ),
+    )
+    svc.check_updates("vllm")
+    job_win = svc.start_update("vllm")
+    done_win = _wait_job(svc, job_win.id)
+    assert done_win is not None and done_win.status == "completed"
+    assert len(ran_cmds) == 1
+    assert ran_cmds[0][0] == "wsl"
+    joined = " ".join(ran_cmds[0])
+    assert "--require-hashes" in joined
+    assert "--no-deps" in joined
+    assert "vllm-requirements.lock" in joined
+    assert "--upgrade" not in joined
 
 
 def test_start_update_strata_brew_and_fail_closed_github(monkeypatch, tmp_path: Path):
