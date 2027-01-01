@@ -56,6 +56,8 @@ class GatewayServer:
             "access_log": False,
             "lifespan": "off",
             "ws": "none",
+            # uvicorn's default log formatter calls sys.stdout.isatty(), and the windowed exe has no stdout.
+            "log_config": None,
         }
         fingerprint = ""
         if config.listens_beyond_loopback:
