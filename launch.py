@@ -267,7 +267,9 @@ def main() -> None:
         "host": effective_host,
         "port": port,
         "log_level": "warning" if frozen else "info",
-        "ws": "websockets",
+        # uvicorn >= 0.56 deprecates the legacy "websockets" implementation and
+        # "auto" selects websockets-sansio (or wsproto) without the warning.
+        "ws": "auto",
     }
     if tls_info:
         uv_kwargs["ssl_certfile"] = str(tls_info[0])
