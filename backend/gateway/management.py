@@ -89,11 +89,13 @@ def create_gateway_router(
         shown = ""
         if listening:
             name = listening.host if listening.host not in ("0.0.0.0", "::") else next(iter(listening.allowed_hosts), "")
-            shown = f"http://{name or '127.0.0.1'}:{listening.port}/v1"
+            shown = f"{server.scheme}://{name or '127.0.0.1'}:{listening.port}/v1"
         return {
             "config": cfg.model_dump(),
             "running": server.running,
             "url": shown,
+            "tls": server.tls_enabled,
+            "tls_fingerprint": server.tls_fingerprint,
             "error": server.error,
             "local_engine": {"running": engine is not None, "model": engine.model if engine else ""},
             "backends": len(store.list_backends()),
