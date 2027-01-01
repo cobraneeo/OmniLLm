@@ -171,7 +171,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
     # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
-    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url())
+    ck_project_flags = HubProjectFlags(
+        lambda: ck_manager.hub_base_url(),
+        hub_token=lambda: gateway_store.context_token("hub"),
+    )
     gateway_server = GatewayServer(
         create_gateway_app(
             gateway_store,
@@ -179,7 +182,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             on_local_progress=telemetry.record_generation_progress,
             on_local_complete=telemetry.record_generation_complete,
             confidential_project=ck_project_flags.is_confidential,
-        )
+        ),
+        tls_dir=store.data_dir / "gateway_tls",
     )
 
     def local_llm_url_provider() -> Optional[str]:
@@ -211,6 +215,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
     os.environ.setdefault("CK_HUB_AUTOSTART", "0")
     ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
+    if not ck_manager.managed_externally:
+        if not ck_hub_service.token:
+            ck_hub_service.token = ck_manager.ensure_hub_token()
+        ck_manager._on_hub_token = lambda tok: setattr(ck_hub_service, "token", tok)
 
     def _can_auto_install_update() -> bool:
         st = proc_mgr.get_state()
@@ -911,7 +919,8 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
             if listening is None:
                 raise HTTPException(status_code=409, detail="Activa el router de OmniLLm antes de conectar el cliente a través de él.")
             _, client_key = gateway_store.rotate_client(client, name=client)
-            api_url = f"http://{listening.host}:{listening.port}"
+            host = "127.0.0.1" if listening.host in ("0.0.0.0", "::") else listening.host
+            api_url = f"{gateway_server.scheme}://{host}:{listening.port}"
             model_id = "omnillm"
             api_key = client_key
             engine = f"router · {engine}"

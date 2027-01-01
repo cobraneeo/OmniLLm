@@ -15,3 +15,5 @@ packaging/macos/*.icns
 packaging/macos/*.iconset/
 .DS_Store
 Thumbs.db
+.npm-cache/
+.pyinstaller-cache/
