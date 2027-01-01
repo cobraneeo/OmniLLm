@@ -48,6 +48,7 @@ DEFAULT_CONFIDENTIAL_CLIENTS = "omnillm-router,opencode,dsh-mcp-client"
 # Earlier default that listed micro-harness; a config still holding it unchanged is migrated on load.
 _LEGACY_DEFAULT_CONFIDENTIAL_CLIENTS = "omnillm-router,micro-harness,opencode,dsh-mcp-client"
 TOKEN_PREFIX = "ck_"
+HUB_TOKEN_PREFIX = "ckh_"
 _MAX_LOG_LINES = 300
 
 # Variables scrubbed from inherited environment so parent shells never leak selection/confidential flags.
@@ -60,6 +61,7 @@ _SCRUBBED_CK_VARS = (
     "CK_TRANSPORT",
     "CK_CONFIDENTIAL",
     "CK_HTTP_TOKEN",
+    "CK_HUB_TOKEN",
     "CK_HTTP_ALLOWED_HOSTS",
 )
 
@@ -361,6 +363,7 @@ class ContextKernelManager:
         gateway_store: GatewayStore,
         *,
         local_llm_url_provider: Optional[Callable[[], Optional[str]]] = None,
+        on_hub_token: Optional[Callable[[str], None]] = None,
         spawner: Optional[Callable[..., subprocess.Popen[Any]]] = None,
         probe_fn: Optional[Callable[[ServiceId, str, str], AwaitableBool]] = None,
         startup_timeout_s: float = 15.0,
@@ -370,6 +373,7 @@ class ContextKernelManager:
         self.default_ck_dir = self.data_dir / "context_kernel"
         self._gateway_store = gateway_store
         self._local_llm_url_provider = local_llm_url_provider
+        self._on_hub_token = on_hub_token
         self._spawner = spawner or subprocess.Popen
         self._probe_fn = probe_fn
         self._startup_timeout_s = startup_timeout_s
@@ -439,11 +443,25 @@ class ContextKernelManager:
         return f"http://{host}:{port}/mcp"
 
     # ── tokens & gateway sync ────────────────────────────────────────────
+    def hub_token(self) -> str:
+        return self._gateway_store.context_token("hub")
+
+    def ensure_hub_token(self) -> str:
+        self._refuse_if_external()
+        hub_tok = self._gateway_store.context_token("hub")
+        if not hub_tok:
+            hub_tok = HUB_TOKEN_PREFIX + secrets.token_urlsafe(32)
+            self._gateway_store.set_context_settings(self._gateway_store.get_context_settings(), {"hub": hub_tok})
+            if self._on_hub_token is not None:
+                self._on_hub_token(hub_tok)
+        return hub_tok
+
     def ensure_tokens(self) -> tuple[str, str]:
-        """Ensure both normal and confidential tokens exist in the keyring and return them."""
+        """Ensure normal, confidential, and hub tokens exist in the keyring and return the engine tokens."""
         self._refuse_if_external()
         normal_tok = self._gateway_store.context_token("normal")
         conf_tok = self._gateway_store.context_token("confidencial")
+        hub_tok = self._gateway_store.context_token("hub")
         updates: dict[str, Optional[str]] = {}
         if not normal_tok:
             normal_tok = TOKEN_PREFIX + secrets.token_urlsafe(32)
@@ -451,6 +469,9 @@ class ContextKernelManager:
         if not conf_tok:
             conf_tok = TOKEN_PREFIX + secrets.token_urlsafe(32)
             updates["confidencial"] = conf_tok
+        if not hub_tok:
+            hub_tok = HUB_TOKEN_PREFIX + secrets.token_urlsafe(32)
+            updates["hub"] = hub_tok
         cfg = self.get_config()
         if updates or cfg.sync_gateway:
             current_settings = self._gateway_store.get_context_settings()
@@ -463,6 +484,8 @@ class ContextKernelManager:
                 else current_settings
             )
             self._gateway_store.set_context_settings(settings, updates)
+        if "hub" in updates and self._on_hub_token is not None:
+            self._on_hub_token(hub_tok)
         return normal_tok, conf_tok
 
     def _sync_gateway_urls_only(self, cfg: ContextKernelConfig) -> None:
@@ -479,6 +502,7 @@ class ContextKernelManager:
             cfg = self.get_config()
             new_normal = TOKEN_PREFIX + secrets.token_urlsafe(32)
             new_conf = TOKEN_PREFIX + secrets.token_urlsafe(32)
+            new_hub = HUB_TOKEN_PREFIX + secrets.token_urlsafe(32)
             current_settings = self._gateway_store.get_context_settings()
             settings = (
                 ContextSettings(
@@ -488,7 +512,11 @@ class ContextKernelManager:
                 if cfg.sync_gateway
                 else current_settings
             )
-            self._gateway_store.set_context_settings(settings, {"normal": new_normal, "confidencial": new_conf})
+            self._gateway_store.set_context_settings(
+                settings, {"normal": new_normal, "confidencial": new_conf, "hub": new_hub}
+            )
+            if self._on_hub_token is not None:
+                self._on_hub_token(new_hub)
             was_running = self.any_running()
         if was_running:
             await self.stop()
@@ -521,9 +549,16 @@ class ContextKernelManager:
             return False
         return host == router.host.lower() or _is_loopback_literal(host)
 
-    def _build_hub_env(self, inst: DetectedCkInstallation) -> dict[str, str]:
+    def _build_hub_env(self, inst: DetectedCkInstallation, *, hub_token: str = "") -> dict[str, str]:
         env = self._base_child_env(inst.extra_bin_dirs, keep_cloud=_HUB_CLOUD_VARS)
         # Never set CK_CONFIDENTIAL on ck-hub: each project child decides its own confidential mode.
+        tok = (
+            hub_token
+            or self._gateway_store.context_token("hub")
+            or ("" if self.managed_externally else self.ensure_hub_token())
+        )
+        if tok:
+            env["CK_HUB_TOKEN"] = tok
         local_url = self._local_llm_url_provider() if self._local_llm_url_provider is not None else None
         if local_url:
             # The engine OmniLLm runs wins over an inherited value (which may be the router itself).
@@ -587,7 +622,8 @@ class ContextKernelManager:
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(1.5), follow_redirects=False) as http:
                 if service_id == "hub":
-                    resp = await http.get(f"{url}/api")
+                    headers = {"Authorization": f"Bearer {token}"} if token else {}
+                    resp = await http.get(f"{url}/api", headers=headers)
                     return resp.status_code == 200
                 headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
                 if token:
@@ -686,7 +722,8 @@ class ContextKernelManager:
             ensure_private_dir(hub_db.parent)
             cwd = inst.repo_root or hub_db.parent
             normal_tok, conf_tok = self.ensure_tokens()
-            redact_list = [t for t in (normal_tok, conf_tok) if t]
+            hub_tok = self.hub_token()
+            redact_list = [t for t in (normal_tok, conf_tok, hub_tok) if t]
 
             # 1. Start ck-hub serve first so hub.db is created and ready before multi-project engines check it.
             hub_url = self.hub_base_url(cfg)
@@ -702,8 +739,10 @@ class ContextKernelManager:
                 "--sync-interval",
                 str(cfg.sync_interval),
             ]
-            hub_rt = self._spawn_one("hub", hub_argv, self._build_hub_env(inst), cwd, hub_url, redact_list)
-            if not await self._wait_until_ready(hub_rt):
+            hub_rt = self._spawn_one(
+                "hub", hub_argv, self._build_hub_env(inst, hub_token=hub_tok), cwd, hub_url, redact_list
+            )
+            if not await self._wait_until_ready(hub_rt, hub_tok):
                 err = hub_rt.error or "No se pudo iniciar ck-hub."
                 await self._stop_unlocked(keep_errors=True)
                 raise RuntimeError(err)

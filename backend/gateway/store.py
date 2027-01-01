@@ -78,7 +78,11 @@ class GatewayStore:
             return self.get_config()
 
     # ── Context Kernel engines ───────────────────────────────────────────
-    _CK_TOKEN_KEYS = {"normal": "gateway_ck_normal", "confidencial": "gateway_ck_confidencial"}
+    _CK_TOKEN_KEYS = {
+        "normal": "gateway_ck_normal",
+        "confidencial": "gateway_ck_confidencial",
+        "hub": "gateway_ck_hub",
+    }
 
     def get_context_settings(self) -> ContextSettings:
         ext = self.external_context

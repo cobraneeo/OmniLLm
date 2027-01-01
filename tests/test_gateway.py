@@ -353,3 +353,51 @@ def test_connectors_point_at_the_router_when_it_runs(tmp_path: Path, monkeypatch
         r = c.post("/api/clients/configure/deepseek-harness").json()
         assert r["via"] == "router" and "http://127.0.0.1:7870/v1" in dsh_path.read_text()
         app.state.gateway_server.listening = None
+
+
+def test_gateway_rejects_oversized_body_before_reading_all(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from backend.gateway import app as gw_app
+
+    monkeypatch.setattr(gw_app, "MAX_BODY_BYTES", 64)
+    s = _store(tmp_path)
+    _, key = s.create_client("cli")
+    app = create_gateway_app(s, lambda: ENGINE, transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+
+    async def run_checks() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7870") as client:
+            # 1. Content-Length over the limit returns 413 without consuming any chunk.
+            consumed_cl = 0
+
+            async def cl_stream():
+                nonlocal consumed_cl
+                for _ in range(5):
+                    consumed_cl += 1
+                    yield b"x" * 25
+
+            r1 = await client.post(
+                "/v1/chat/completions",
+                content=cl_stream(),
+                headers={**_auth(key), "Content-Length": "125"},
+            )
+            assert r1.status_code == 413
+            assert consumed_cl == 0
+
+            # 2. Chunked stream without Content-Length stops before reading the whole payload.
+            consumed_chunked = 0
+
+            async def chunked_stream():
+                nonlocal consumed_chunked
+                for _ in range(10):
+                    consumed_chunked += 1
+                    yield b"y" * 20
+
+            r2 = await client.post(
+                "/v1/chat/completions",
+                content=chunked_stream(),
+                headers=_auth(key),
+            )
+            assert r2.status_code == 413
+            assert 0 < consumed_chunked <= 4
+
+    asyncio.run(run_checks())

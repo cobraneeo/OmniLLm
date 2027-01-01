@@ -171,7 +171,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
 
     gateway_store = GatewayStore(store.data_dir, store.secrets)
     # ck-hub's registry says which projects are NDA; `ck_manager` (below) knows where the hub listens.
-    ck_project_flags = HubProjectFlags(lambda: ck_manager.hub_base_url())
+    ck_project_flags = HubProjectFlags(
+        lambda: ck_manager.hub_base_url(),
+        hub_token=lambda: gateway_store.context_token("hub"),
+    )
     gateway_server = GatewayServer(
         create_gateway_app(
             gateway_store,
@@ -211,6 +214,10 @@ def create_app(data_dir: Optional[Path] = None, allowed_hosts: Iterable[str] = (
     os.environ.setdefault("CK_HUB_URL", ck_manager.hub_base_url())
     os.environ.setdefault("CK_HUB_AUTOSTART", "0")
     ck_api_router, ck_hub_service = create_context_kernel_router(agent_harness, agent_endpoint_provider)
+    if not ck_manager.managed_externally:
+        if not ck_hub_service.token:
+            ck_hub_service.token = ck_manager.ensure_hub_token()
+        ck_manager._on_hub_token = lambda tok: setattr(ck_hub_service, "token", tok)
 
     def _can_auto_install_update() -> bool:
         st = proc_mgr.get_state()

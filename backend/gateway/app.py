@@ -299,11 +299,23 @@ def create_gateway_app(
         }
 
     async def read_json(request: Request) -> dict[str, Any] | tuple[int, str, str]:
-        raw = await request.body()
-        if len(raw) > MAX_BODY_BYTES:
-            return 413, "request_too_large", "La petición supera el tamaño máximo del router."
+        too_large = (413, "request_too_large", "La petición supera el tamaño máximo del router.")
+        cl_header = request.headers.get("content-length")
+        if cl_header is not None:
+            try:
+                if int(cl_header) > MAX_BODY_BYTES:
+                    return too_large
+            except ValueError:
+                return 400, "invalid_request", "Cabecera Content-Length no válida."
+        buf = bytearray()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > MAX_BODY_BYTES:
+                return too_large
+            buf.extend(chunk)
         try:
-            body = json.loads(raw or b"{}")
+            body = json.loads(bytes(buf) or b"{}")
         except json.JSONDecodeError:
             return 400, "invalid_json", "El cuerpo no es JSON válido."
         if not isinstance(body, dict):
