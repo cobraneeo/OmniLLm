@@ -8,7 +8,7 @@ from __future__ import annotations
 import datetime as dt
 import ipaddress
 
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query
@@ -36,6 +36,7 @@ from backend.gateway.models import (
     same_engine_endpoint,
 )
 from backend.gateway.node_discovery import discover, fetch_certificate, fingerprint
+from backend.gateway.pairing import PairingClient, PairingError, slug
 from backend.gateway.routing import resolve_route, route_privacy
 from backend.gateway.self_hosts import own_ips
 from backend.gateway.server import GatewayServer
@@ -305,6 +306,45 @@ def create_gateway_router(
         if not pem:
             raise HTTPException(502, "En esa dirección no responde una Plataforma con su certificado.")
         return {"ca_pem": pem, "fingerprint": fingerprint(pem)}
+
+    pairing = PairingClient(store)
+
+    @router.post("/nodes-pair")
+    async def pair_node(body: NodeCertificate) -> dict[str, str]:
+        """Ask the OmniLLm at ``base_url`` to let this one use it: the code its user has to see too."""
+        if not is_private_url(body.base_url):
+            raise HTTPException(400, NOT_PRIVATE_HOST_MESSAGE.format(host=url_host(body.base_url) or body.base_url))
+        try:
+            return await pairing.ask(body.base_url)
+        except PairingError as exc:
+            raise HTTPException(exc.status, exc.message) from exc
+        except ValueError as exc:
+            raise HTTPException(400, "Esa dirección no es válida.") from exc
+
+    @router.post("/nodes-pair/{pair_id}")
+    async def check_pairing(pair_id: str) -> dict[str, str]:
+        try:
+            result = await pairing.check(pair_id)
+        except PairingError as exc:
+            raise HTTPException(exc.status, exc.message) from exc
+        if result["status"] == "accepted":
+            server.app.state.nodes.forget(result["node"])
+        return result
+
+    @router.get("/pairing-requests")
+    async def pairing_requests() -> list[dict[str, str]]:
+        """Who asks to use this machine (standalone; in service mode the Plataforma has them)."""
+        return server.app.state.pairing.pending()
+
+    @router.post("/pairing-requests/{request_id}/{decision}")
+    async def decide_pairing(request_id: str, decision: Literal["accept", "reject"]) -> dict[str, bool]:
+        def make_key(name: str) -> str:
+            return store.rotate_client(f"nodo-{slug(name)}", name=f"Nodo {name}")[1]
+        try:
+            server.app.state.pairing.decide(request_id, make_key if decision == "accept" else None)
+        except PairingError as exc:
+            raise HTTPException(exc.status, exc.message) from exc
+        return {"ok": True}
 
     @router.put("/nodes/{node_id}")
     async def put_node(node_id: str, node: GatewayNode) -> dict[str, Any]:

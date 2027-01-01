@@ -40,6 +40,7 @@ import {
   GatewayNodeSettings,
   GatewayNodesView,
   GatewayRecentEntry,
+  PairingRequest,
   GatewayRoute,
   GatewayRouteView,
   GatewayStatus,
@@ -82,8 +83,11 @@ function usageQuery(params: UsageFilters & { group_by?: string }): string {
   return q.toString()
 }
 
+/** In the Plataforma its gateway keeps them, outside this UI's folder: the key handed over is one of its accounts'. */
+const PLATFORM_PAIRING = '/platform/api/nodos'
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(withBase(url), {
+  const res = await fetch(url.startsWith(PLATFORM_PAIRING) ? url : withBase(url), {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
   })
@@ -284,6 +288,19 @@ export const api = {
   discoverGatewayNodes: () => request<GatewayNodeFound[]>('/api/gateway/nodes-discover', { method: 'POST' }),
   getGatewayNodeCertificate: (base_url: string) =>
     request<{ ca_pem: string; fingerprint: string }>('/api/gateway/nodes-certificate', { method: 'POST', body: JSON.stringify({ base_url }) }),
+  /** Ask the OmniLLm at `base_url` to let this one use it: someone has to accept it there. */
+  pairGatewayNode: (base_url: string) =>
+    request<{ id: string; name: string; code: string }>('/api/gateway/nodes-pair', { method: 'POST', body: JSON.stringify({ base_url }) }),
+  checkGatewayPairing: (id: string) =>
+    request<{ status: 'pending' | 'accepted' | 'rejected' }>(`/api/gateway/nodes-pair/${encodeURIComponent(id)}`, { method: 'POST' }),
+  getPairingRequests: () =>
+    request<PairingRequest[]>(actsAsService(knownServiceMode()) ? PLATFORM_PAIRING : '/api/gateway/pairing-requests'),
+  /** `password`: the Plataforma's account one, when it asks for it again. */
+  decidePairing: (id: string, decision: 'accept' | 'reject', password?: string) =>
+    request<{ ok: boolean }>(
+      `${actsAsService(knownServiceMode()) ? PLATFORM_PAIRING : '/api/gateway/pairing-requests'}/${encodeURIComponent(id)}/${decision}`,
+      { method: 'POST', body: JSON.stringify(password ? { actual: password } : {}) },
+    ),
   saveGatewayNode: (n: GatewayNodeDraft) =>
     request<GatewayNodesView>(`/api/gateway/nodes/${encodeURIComponent(n.id)}`, { method: 'PUT', body: JSON.stringify(n) }),
   deleteGatewayNode: (id: string) =>

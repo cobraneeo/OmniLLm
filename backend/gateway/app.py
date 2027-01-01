@@ -44,6 +44,7 @@ from backend.gateway.models import (
     validate_id,
 )
 from backend.gateway.nodes import FORWARDED_HEADER, NODE_FAILED_ROLE, NodePool, pinned_transport
+from backend.gateway.pairing import PairingDesk, PairingError
 from backend.gateway.privacy import direct_transport, is_private_url
 from backend.gateway.routing import CONFIDENTIAL_HEADER, is_confidential, list_models, resolve_route
 from backend.gateway.store import GatewayStore
@@ -467,6 +468,8 @@ def create_gateway_app(
     app.state.usage = usage
     nodes = NodePool(store, active_engine, transport=transport)
     app.state.nodes = nodes
+    desk = PairingDesk()
+    app.state.pairing = desk
     # Remembered OpenAI Chat Completions parameter quirks per (backend_id, upstream_model).
     compat_quirks: dict[tuple[str, str], set[str]] = {}
 
@@ -609,6 +612,24 @@ def create_gateway_app(
         if isinstance(client, JSONResponse):
             return client
         return nodes.own_status()
+
+    @app.post("/v1/omnillm/pair")
+    async def pair(request: Request) -> Any:
+        """Without a key: another OmniLLm asks to have this one as a node (``backend.gateway.pairing``). Nothing comes
+        out of here until someone accepts it on the Router page. In service mode the Plataforma has its own."""
+        if service:
+            return openai_error(404, "not_found", "En la Plataforma se empareja por su pasarela.")
+        raw = b""
+        async for chunk in request.stream():
+            raw += chunk
+            if len(raw) > 4096:
+                return openai_error(413, "request_too_large", "Petición demasiado grande.")
+        try:
+            return desk.handle(json.loads(raw or b"{}"), request.client.host if request.client else "")
+        except (ValueError, RecursionError):
+            return openai_error(400, "invalid_request", "Petición no válida.")
+        except PairingError as exc:
+            return openai_error(exc.status, "pairing", exc.message)
 
     @app.get("/v1/models")
     async def models(request: Request) -> Any:

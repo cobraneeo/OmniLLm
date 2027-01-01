@@ -464,6 +464,14 @@ export interface GatewayNodesView {
   nodes: GatewayNodeView[]
 }
 
+/** Another machine that asks to use this one's models: its `code` must be the one its own screen shows. */
+export interface PairingRequest {
+  id: string
+  name: string
+  ip: string
+  code: string
+}
+
 /** An OmniLLm router or a Plataforma that answered on the local network. */
 export interface GatewayNodeFound {
   kind: 'omnillm' | 'plataforma'

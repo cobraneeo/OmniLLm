@@ -296,6 +296,7 @@ def test_conversation_key_ignores_later_turns() -> None:
 
 def test_management_api(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("OMNILLM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNILLM_DISABLE_KEYRING", "1")  # never this machine's own keys
     client = TestClient(create_app(), base_url="http://127.0.0.1:7860")
     base = "/api/gateway"
     node = {"id": "pc", "base_url": "http://192.168.1.20:7870/v1", "api_key": "omk_secreta-larga-1234", "enabled": False}

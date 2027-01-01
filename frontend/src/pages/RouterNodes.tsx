@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Radar, Save, Share2, Star, Trash2 } from 'lucide-react'
 import { api } from '../api'
-import { GatewayNodeDraft, GatewayNodeFound, GatewayNodeSettings, GatewayNodeView, GatewayNodesView } from '../types'
+import { GatewayNodeDraft, GatewayNodeFound, GatewayNodeSettings, GatewayNodeView, GatewayNodesView, PairingRequest } from '../types'
 
 const REFRESH_MS = 3000
+const PAIRING_MS = 2000
 const EMPTY: GatewayNodeDraft = { id: '', name: '', base_url: '', api_key: '', slots: null, enabled: true }
+
+/** `482913` → `482 913` */
+const shownCode = (code: string) => `${code.slice(0, 3)} ${code.slice(3)}`
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -50,6 +54,7 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
   const [certificate, setCertificate] = useState('')
   const [busy, setBusy] = useState(false)
   const searched = useRef(false)
+  const [asked, setAsked] = useState<{ id: string; name: string; code: string } | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -166,6 +171,51 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
     </button>
   )
 
+  const pair = async (base_url: string) => {
+    close()
+    setAsked(null)
+    setBusy(true)
+    onError('')
+    try {
+      setAsked(await api.pairGatewayNode(base_url))
+    } catch (e) {
+      onError(errText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Waiting for the other machine's yes.
+  useEffect(() => {
+    if (!asked) return
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout>
+    const check = async () => {
+      try {
+        const { status } = await api.checkGatewayPairing(asked.id)
+        if (stopped) return
+        if (status === 'pending') {
+          timer = setTimeout(check, PAIRING_MS)
+          return
+        }
+        if (status === 'rejected') onError(`${asked.name || 'El otro equipo'} ha rechazado la petición.`)
+        else {
+          await load()
+          search()
+        }
+      } catch (e) {
+        if (stopped) return
+        onError(errText(e))
+      }
+      setAsked(null)
+    }
+    timer = setTimeout(check, PAIRING_MS)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [asked, load, search, onError])
+
   const news = (found || []).filter((f) => !f.added)
   const sharing = !!settings?.enabled && !!view?.nodes.some((n) => n.enabled)
 
@@ -187,15 +237,34 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
         </button>
       </div>
 
+      <PairingRequests onError={onError} />
+
+      {asked && (
+        <div className="toggle-row" role="status" style={{ marginBottom: 8 }}>
+          <span>
+            Esperando a <strong>{asked.name || 'el otro equipo'}</strong>. Ábrele OmniLLm → Router y pulsa «Aceptar» si ves allí este
+            mismo código: <strong className="mono" style={{ fontSize: 17 }}>{shownCode(asked.code)}</strong>
+          </span>
+          <button className="btn btn-sm" type="button" onClick={() => setAsked(null)}>
+            Cancelar
+          </button>
+        </div>
+      )}
+
       {news.map((f) => (
         <div key={f.base_url} className="toggle-row" style={{ marginBottom: 8 }}>
           <span>
             <strong>{f.host === '127.0.0.1' ? 'Otro en este equipo' : f.name || f.host}</strong> · {f.kind === 'plataforma' ? 'Plataforma' : 'OmniLLm'} en{' '}
             <span className="mono">{f.base_url}</span>
           </span>
-          <button className="btn btn-sm btn-primary" type="button" onClick={() => add(f)}>
-            <Plus size={12} /> Añadir
-          </button>
+          <span style={{ whiteSpace: 'nowrap' }}>
+            <button className="btn btn-sm btn-primary" type="button" disabled={busy || !!asked} onClick={() => pair(f.base_url)}>
+              <Plus size={12} /> Añadir
+            </button>{' '}
+            <button className="btn btn-sm" type="button" onClick={() => add(f)}>
+              Con una clave
+            </button>
+          </span>
         </div>
       ))}
       {found && !searching && news.length === 0 && (
@@ -341,7 +410,7 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
                 }} />
             </div>
             <div className="field">
-              <label htmlFor="nodo-clave">Clave {editing ? '(vacía = conservar la actual)' : ''}</label>
+              <label htmlFor="nodo-clave">Clave {editing ? '(vacía = conservar la actual)' : '(vacía = pedir permiso al otro equipo)'}</label>
               <input id="nodo-clave" className="input mono" type="password" autoComplete="off" placeholder={kind === 'plataforma' ? 'plk_…' : 'omk_…'}
                 value={draft.api_key} onChange={(e) => setDraft({ ...draft, api_key: e.target.value })} />
               <div className="section-subtitle" style={{ marginTop: 4 }}>
@@ -366,9 +435,10 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
             )}
           </div>
           <div style={{ display: 'flex', gap: 10, marginTop: 10 }}>
-            <button className="btn btn-primary" type="button" onClick={save}
-              disabled={busy || !draft.id.trim() || !draft.base_url.trim() || (!editing && !draft.api_key.trim())}>
-              <Save size={14} /> Guardar nodo
+            <button className="btn btn-primary" type="button"
+              onClick={() => (editing || draft.api_key.trim() ? save() : pair(draft.base_url.trim()))}
+              disabled={busy || !draft.base_url.trim() || ((editing || !!draft.api_key.trim()) && !draft.id.trim())}>
+              <Save size={14} /> {editing || draft.api_key.trim() ? 'Guardar nodo' : 'Pedir permiso'}
             </button>
             <button className="btn" type="button" onClick={close}>
               Cancelar
@@ -381,6 +451,74 @@ export function NodesCard({ onError }: { onError: (msg: string) => void }) {
         </button>
       )}
     </div>
+  )
+}
+
+/** Other machines that ask to use this one's models, to accept or reject them here. */
+function PairingRequests({ onError }: { onError: (msg: string) => void }) {
+  const [requests, setRequests] = useState<PairingRequest[]>([])
+  const [busy, setBusy] = useState(false)
+  // The Plataforma asks an administrator's password again after a while.
+  const [needs, setNeeds] = useState('')
+  const [password, setPassword] = useState('')
+
+  const load = useCallback(() => {
+    // Quiet: an older Plataforma, or an account that can't accept them, has none to show.
+    api.getPairingRequests().then(setRequests).catch(() => setRequests([]))
+  }, [])
+  useEffect(() => {
+    load()
+    const timer = setInterval(() => !document.hidden && load(), PAIRING_MS)
+    return () => clearInterval(timer)
+  }, [load])
+
+  const decide = async (r: PairingRequest, decision: 'accept' | 'reject') => {
+    setBusy(true)
+    onError('')
+    try {
+      await api.decidePairing(r.id, decision, needs === r.id ? password : undefined)
+      setNeeds('')
+    } catch (e) {
+      if (/contraseña/i.test(errText(e))) setNeeds(r.id)
+      onError(errText(e))
+    } finally {
+      setPassword('')
+      setBusy(false)
+      load()
+    }
+  }
+
+  return (
+    <>
+      {requests.map((r) => (
+        <div key={r.id} className="toggle-row" role="alert" style={{ marginBottom: 8, borderColor: 'var(--cyan)' }}>
+          <span>
+            <strong>{r.name}</strong> (<span className="mono">{r.ip}</span>) quiere usar los modelos de este equipo. Acéptalo solo si
+            allí se ve este código: <strong className="mono" style={{ fontSize: 17 }}>{shownCode(r.code)}</strong>
+          </span>
+          <span style={{ whiteSpace: 'nowrap' }}>
+            {needs === r.id && (
+              <input
+                className="input"
+                type="password"
+                autoComplete="current-password"
+                aria-label="Tu contraseña de la Plataforma"
+                placeholder="Tu contraseña"
+                style={{ width: 150, marginRight: 6 }}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            )}
+            <button className="btn btn-sm btn-primary" type="button" disabled={busy} onClick={() => decide(r, 'accept')}>
+              Aceptar
+            </button>{' '}
+            <button className="btn btn-sm" type="button" disabled={busy} onClick={() => decide(r, 'reject')}>
+              Rechazar
+            </button>
+          </span>
+        </div>
+      ))}
+    </>
   )
 }
 

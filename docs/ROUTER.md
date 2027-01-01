@@ -127,9 +127,14 @@ Si hay OmniLLm en más de un equipo de la red local, este router puede repartir 
 notan nada: siguen pidiendo `omnillm` a este router, con su misma clave. Se gestiona en la tarjeta «Nodos» de la página
 Router, que al abrirse busca otros OmniLLm (puerto 7870) y Plataformas (7443) en las redes /24 de este equipo.
 
-**Añadir un nodo.** Encontrarlo no basta: hace falta una clave creada en él (`omk_…` en Router → Agentes y aplicaciones, o `plk_…` de una
-cuenta de tipo agente si es una Plataforma). El otro router debe estar activo y escuchar en la red local. De una Plataforma
-se guarda además su certificado: compara la huella con la de `plataforma red`. Si cambia, hay que volver a guardarlo.
+**Añadir un nodo.** Pulsa «Añadir» aquí. En el otro equipo, en OmniLLm → Router, aparece la petición con un código de seis
+cifras: si es el mismo que ves aquí, pulsa «Aceptar». La clave pasa sola de un equipo a otro. Nadie entra sin ese sí, y la
+petición caduca a los cinco minutos. El otro router debe estar activo y escuchar en la red local. También se puede añadir
+«Con una clave» creada en él (`omk_…` en Router → Agentes y aplicaciones, o `plk_…` de una cuenta de tipo agente si es una
+Plataforma), que es lo que hace falta si tiene una versión anterior.
+
+De una Plataforma se guarda además su certificado, y el código depende de él: si no coincide, alguien podría estar en medio.
+Entre dos OmniLLm sueltos no hay certificado y la clave viaja sin cifrar por la red local, como cada petición.
 
 | Qué se pide | Quién puede atenderlo |
 |---|---|
