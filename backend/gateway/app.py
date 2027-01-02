@@ -20,11 +20,12 @@ import time
 from collections import deque
 from typing import Any, AsyncIterator, Awaitable, Callable, Deque, Iterable, Optional
 
+import anyio
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.gateway.ck_client import ContextKernelClient
 from backend.gateway.context_stage import ContextStage, StageRefusal
@@ -242,6 +243,52 @@ def _heal_anthropic_400(body: dict[str, Any], err_bytes: bytes) -> tuple[Optiona
     return None, None
 
 
+# How often a request still waiting for its first byte checks that its client is there.
+_HANGUP_CHECK_S = 1.0
+
+
+async def _while_the_client_waits(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
+    """Run ``app`` and cancel it if the client hangs up before the answer starts.
+
+    From the first byte on, ``StreamingResponse`` does it. Before, nobody was listening: a cut request went on waiting
+    for its backend (minutes, with a long prompt), and it kept its place in the engine or node that served it."""
+    asked = started = gone = False
+
+    async def receive_body() -> Message:
+        nonlocal asked, gone
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            gone = True
+        elif not message.get("more_body", False):
+            asked = True
+        return message
+
+    async def send_answer(message: Message) -> None:
+        nonlocal started
+        started = True
+        await send(message)
+
+    task = asyncio.ensure_future(app(scope, receive_body, send_answer))
+    try:
+        while not started and not task.done():
+            await asyncio.wait({task}, timeout=_HANGUP_CHECK_S)
+            if not asked or started or task.done():
+                continue  # while the body arrives, its reader is the one who finds out
+            if not gone:
+                # A look without waiting: with the whole body read, all that can come is the disconnect.
+                with anyio.CancelScope() as look:
+                    look.cancel()
+                    gone = (await receive())["type"] == "http.disconnect"
+            if gone:
+                logger.info("gateway: el cliente colgó antes de la respuesta; se cancela la petición")
+                return
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 class GatewayGuardMiddleware:
     """Refuse browsers and unexpected ``Host`` headers (DNS rebinding).
 
@@ -267,7 +314,7 @@ class GatewayGuardMiddleware:
             return
         state = scope.setdefault("state", {})
         try:
-            await self.app(scope, receive, send)
+            await _while_the_client_waits(self.app, scope, receive, send)
         finally:
             # The account's place (`AccountSlots`), however the request ended: answered, cut by the client or failed.
             release = state.get("release_slot")

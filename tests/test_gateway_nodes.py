@@ -240,6 +240,43 @@ def test_anthropic_and_streaming_through_a_node(pair, net) -> None:
     assert not any(mac.pool.inflight.values())
 
 
+@pytest.mark.parametrize("stream", [True, False])
+def test_hanging_up_before_the_answer_gives_the_place_back(pair, net, monkeypatch, stream) -> None:
+    mac, _ = pair
+    mac.store.set_node_settings(NodeSettings(primary="pc"))
+    monkeypatch.setattr("backend.gateway.app._HANGUP_CHECK_S", 0.02)
+    body = json.dumps({"model": "omnillm", "stream": stream, "messages": [{"role": "user", "content": "hola"}]}).encode()
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "POST",
+             "scheme": "http", "path": "/v1/chat/completions", "raw_path": b"/v1/chat/completions", "query_string": b"",
+             "root_path": "", "client": ("127.0.0.1", 5000), "server": ("127.0.0.1", 7870),
+             "headers": [(b"host", b"127.0.0.1:7870"), (b"authorization", f"Bearer {mac.key}".encode()),
+                         (b"content-type", b"application/json")]}
+
+    async def go() -> None:
+        net.hold, hung_up, sent = asyncio.Event(), asyncio.Event(), []
+        parts = [{"type": "http.request", "body": body[:20], "more_body": True},
+                 {"type": "http.request", "body": body[20:], "more_body": False}]
+
+        async def receive() -> dict[str, Any]:
+            if parts:
+                return parts.pop(0)
+            await hung_up.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        task = asyncio.create_task(mac.app(scope, receive, send))
+        while not net.engine_calls:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)
+        assert not task.done() and mac.pool.inflight["nodo:pc"] == 1  # the engine is silent, but the client waits
+        hung_up.set()
+        await asyncio.wait_for(task, 5)
+        assert not sent and not any(mac.pool.inflight.values())
+    asyncio.run(go())
+
+
 def test_a_long_request_skips_the_node_with_a_small_window(pair, net) -> None:
     mac, pc = pair
     pc.engine = _engine("10.1.0.2", context_window=2048)
